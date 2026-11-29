@@ -2,9 +2,16 @@
 #
 # Install as /etc/mastodon-maintenance.conf or
 # ~/.config/mastodon-maintenance.conf (or pass --config PATH, or set
-# MM_CONFIG). The file must not be writable by group or others:
+# MM_CONFIG). The file must be owned by root or the user running the script,
+# and must not be writable by group or others. Mode 0640 with group mastodon
+# lets the mastodon user (and the systemd unit in contrib/) read it while
+# only root can change it:
 #
-#   install -m 600 mastodon-maintenance.conf.example /etc/mastodon-maintenance.conf
+#   install -o root -g mastodon -m 640 mastodon-maintenance.conf.example /etc/mastodon-maintenance.conf
+#
+# A per-user file needs no special group:
+#
+#   install -m 600 mastodon-maintenance.conf.example ~/.config/mastodon-maintenance.conf
 #
 # Format: KEY=VALUE, one per line. The file is parsed, never executed, so
 # $(...) and backticks are taken literally. Quotes around a value are optional.

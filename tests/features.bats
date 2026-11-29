@@ -521,3 +521,16 @@ SH
     [ "$RC" -eq 3 ]
     [[ "$OUT" == *"lock: $TEST_TMP/custom.lock"* ]]
 }
+
+@test "a value flag followed by another flag is a usage error" {
+    run_clean --notify-url --feeds
+    [ "$RC" -eq 2 ]
+    [[ "$OUT" == *"Invalid value for --notify-url: (missing)"* ]]
+}
+
+@test "a root:group 0640 config file is accepted" {
+    write_config "MEDIA_DAYS=45"
+    chmod 640 "$TEST_TMP/mm.conf"
+    run_clean --config "$TEST_TMP/mm.conf" --media --dry-run
+    [ "$RC" -eq 0 ]
+}

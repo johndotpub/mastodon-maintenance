@@ -279,7 +279,13 @@ NOTIFY_URL=https://n8n.example.com/webhook/mastodon-maintenance
 ```
 
 The file is parsed, never `source`d, so `$(...)` or backticks in a value are
-taken literally. It is refused if it is writable by group or others, or owned by
+taken literally. For `/etc`, install it as `root:mastodon` mode `0640` so the
+`mastodon` user (and the systemd unit) can read it but not change it:
+
+```bash
+install -o root -g mastodon -m 640 contrib/mastodon-maintenance.conf.example /etc/mastodon-maintenance.conf
+```
+ It is refused if it is writable by group or others, or owned by
 anyone other than root or the current user, because it can point the script at
 another directory or command prefix. See
 [`contrib/mastodon-maintenance.conf.example`](contrib/mastodon-maintenance.conf.example)

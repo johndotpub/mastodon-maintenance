@@ -778,7 +778,11 @@ parse_arguments() {
                         apply_setting "$key" false "$arg" || exit $EXIT_USAGE
                         ;;
                     *)
-                        (( $# > 0 )) || usage_error "Invalid value for $arg: (missing)"
+                        # A following flag is never a value: `--notify-url --feeds`
+                        # must fail, not silently swallow the operation.
+                        if (( $# == 0 )) || [[ "$1" == --* ]]; then
+                            usage_error "Invalid value for $arg: (missing)"
+                        fi
                         apply_setting "$key" "$1" "$arg" || exit $EXIT_USAGE
                         shift
                         ;;
