@@ -1,6 +1,15 @@
-# Schedule for mastodon-maintenance@%i.service.
-# Copy and adjust OnCalendar per operation, or use drop-ins:
-#   systemctl edit mastodon-maintenance@maintenance.timer
+# Schedule for mastodon-maintenance@%i.service. The default fits weekly.
+# For the other presets, override OnCalendar with a drop-in:
+#
+#   systemctl edit mastodon-maintenance@daily.timer
+#     [Timer]
+#     OnCalendar=
+#     OnCalendar=*-*-* 04:30:00
+#
+#   systemctl edit mastodon-maintenance@monthly.timer
+#     [Timer]
+#     OnCalendar=
+#     OnCalendar=Sun *-*-01..07 05:30:00
 
 [Unit]
 Description=Mastodon maintenance (%i) schedule

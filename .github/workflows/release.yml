@@ -1,0 +1,51 @@
+name: Release
+
+# Push a tag such as v3.0.0 to publish a release with clean.sh and its
+# SHA256SUMS attached. The tag must match SCRIPT_VERSION in clean.sh.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Check the tag matches the script version
+        run: |
+          script_version=$(sed -n 's/^readonly SCRIPT_VERSION="\(.*\)"/\1/p' clean.sh)
+          if [ "v$script_version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match SCRIPT_VERSION $script_version"
+            exit 1
+          fi
+
+      - name: Run the test suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bats
+          chmod +x clean.sh tests/stubs/*
+          bats tests/
+
+      - name: Build release notes and checksums
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # The CHANGELOG section for this version, without its heading.
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { found = 1; next }
+            found && /^## \[/      { exit }
+            found                  { print }
+          ' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "::error::No CHANGELOG entry for $version"; exit 1; }
+          sha256sum clean.sh > SHA256SUMS
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" clean.sh SHA256SUMS \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag

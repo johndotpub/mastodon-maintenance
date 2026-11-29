@@ -20,16 +20,18 @@ case "$code" in
       echo "bad.example                              suspend"
       echo "Total: 1"; exit 0 ;;
   *"mm:domain-health"*)
-      echo "bad.example                              unreachable (SocketError)"
+      echo "bad.example                              unreachable (ConnectionError)"
       echo "Reachable: 0, unreachable: 1"; exit 0 ;;
   *"mm:inactive-list"*)
       echo "alice                          2020-01-01 00:00:00 UTC"
       echo "Total inactive: 1"; exit 0 ;;
   *"mm:inactive-delete"*)
-      if [[ "$code" == *"dry    = (true)"* ]]; then
+      if [[ "$code" == *"dry = (true)"* ]]; then
           echo "[DRY RUN] would delete alice"; echo "Would delete 1 inactive account(s)"
+      elif [[ -n "${MM_STUB_TOO_MANY:-}" ]]; then
+          echo "ABORT: 99 candidates exceed --max-deletions 25"; exit 3
       else
-          echo "Deleting alice"; echo "Deleted 1 inactive account(s)"
+          echo "DELETED alice"; echo "Deleted 1 inactive account(s)"
       fi
       exit 0 ;;
   *"mm:queue-status"*) echo "Queue Status:"; echo "Sidekiq processes: 2"; exit 0 ;;

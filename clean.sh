@@ -18,7 +18,7 @@
 set -euo pipefail
 
 readonly SCRIPT_NAME="Mastodon Cleanup Script"
-readonly SCRIPT_VERSION="2.0.0"
+readonly SCRIPT_VERSION="3.0.0"
 readonly SCRIPT_AUTHOR="@johndotpub@rewt.link"
 
 # Minimum supported Mastodon version. Verified against lib/mastodon/cli/*.rb
@@ -38,15 +38,19 @@ readonly EXIT_LOCKED=3
 # Defaults
 # =============================================================================
 
-readonly DEFAULT_CONCURRENCY=16
+# Mastodon's own tootctl default. Each parallel command opens up to N+1
+# database connections, so a low default is safe on any instance.
+readonly DEFAULT_CONCURRENCY=5
 readonly DEFAULT_MEDIA_DAYS=90
 readonly DEFAULT_PROFILE_MEDIA_DAYS=90
 readonly DEFAULT_PREVIEW_CARDS_DAYS=30
-readonly DEFAULT_STATUSES_DAYS=30
-readonly DEFAULT_INACTIVE_DAYS=365
+readonly DEFAULT_STATUSES_DAYS=90
+readonly DEFAULT_INACTIVE_DAYS=730
 readonly DEFAULT_DOMAIN_BATCH=25
 readonly DEFAULT_DOMAIN_SEVERITY="suspend"
 readonly DEFAULT_NOTIFY_MODE="json"
+readonly DEFAULT_MAX_DELETIONS=25
+readonly DEFAULT_PROBE_TIMEOUT=300
 
 # =============================================================================
 # Global state
@@ -73,6 +77,11 @@ FEEDS_SKIP_FILLED=false
 ES_ONLY=""
 ES_BATCH_SIZE=""
 ES_RESET=false
+DELETE_INACTIVE_LOCAL=false
+MAX_DELETIONS=$DEFAULT_MAX_DELETIONS
+DELETION_LOG="deleted-accounts.log"
+PROBE_DOMAINS=false
+PROBE_TIMEOUT=$DEFAULT_PROBE_TIMEOUT
 VERBOSE=false
 QUIET=false
 COLOR_MODE="auto"
@@ -119,17 +128,11 @@ RED="" GREEN="" YELLOW="" BLUE="" PURPLE="" NC=""
 
 setup_colors() {
     local use=false
-    case "$COLOR_MODE" in
-        always) use=true ;;
-        never)  use=false ;;
-        *)
-            # Cron mail and log collectors get plain text. NO_COLOR is the
-            # cross-tool convention (https://no-color.org).
-            if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
-                use=true
-            fi
-            ;;
-    esac
+    # Cron mail and log collectors get plain text. NO_COLOR is the
+    # cross-tool convention (https://no-color.org).
+    if [[ "$COLOR_MODE" != "never" && -t 1 && -z "${NO_COLOR:-}" ]]; then
+        use=true
+    fi
     if [[ "$use" == "true" ]]; then
         RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m'
         BLUE='\033[0;34m' PURPLE='\033[0;35m' NC='\033[0m'
@@ -154,11 +157,7 @@ print_log() {
     if [[ "$QUIET" != "true" || "$level" == "WARNING" || "$level" == "ERROR" ]]; then
         # %b only for the colour codes; the message is printed literally so
         # backslashes in domain names or Rails output are never interpreted.
-        if [[ "$stream" == "2" ]]; then
-            printf '%b[%s] [%s]%b %s\n' "$color" "$timestamp" "$level" "$NC" "$message" >&2
-        else
-            printf '%b[%s] [%s]%b %s\n' "$color" "$timestamp" "$level" "$NC" "$message"
-        fi
+        printf '%b[%s] [%s]%b %s\n' "$color" "$timestamp" "$level" "$NC" "$message" >&"$stream"
     fi
     log_to_file "[${timestamp}] [${level}] $message"
 }
@@ -297,6 +296,11 @@ validate_configuration() {
         return 1
     fi
 
+    if ((PROBE_TIMEOUT < 1)); then
+        print_error "Probe timeout must be at least 1 second"
+        return 1
+    fi
+
     if [[ -n "$ES_BATCH_SIZE" ]] && ((ES_BATCH_SIZE < 1)); then
         print_error "Elasticsearch batch size must be at least 1"
         return 1
@@ -313,6 +317,10 @@ validate_configuration() {
 # is a named list of steps. Several operations can be combined in one run; the
 # resulting plan keeps the first occurrence of each step, so overlapping
 # operations never run a step twice.
+#
+# A step's destructive flag is "yes", "no", or the name of a boolean setting
+# that makes it destructive (inactive-delete only deletes with
+# DELETE_INACTIVE_LOCAL=true; otherwise it only previews).
 
 declare -A STEP_FN=() STEP_DESTRUCTIVE=() STEP_DESC=()
 STEP_ORDER=()
@@ -336,11 +344,11 @@ register_step feeds           build_feeds                no  "Rebuild home and l
 register_step clear-cache     clear_cache                yes "Clear the Rails cache in Redis"
 register_step elasticsearch   elasticsearch_maintenance  yes "Deploy and populate search indices"
 register_step inactive-list   list_inactive_accounts     no  "List inactive local accounts"
-register_step inactive-delete delete_inactive_accounts   yes "Delete inactive local accounts"
+register_step inactive-delete delete_inactive_accounts   DELETE_INACTIVE_LOCAL "Delete inactive local accounts (opt-in)"
 register_step media-usage     media_stats                no  "Report media disk usage"
 register_step orphans-preview list_orphaned_media        no  "Preview orphaned media (always a dry run)"
 register_step domain-list     list_domain_blocks         no  "List domain blocks"
-register_step domain-health   check_domain_health        no  "Probe suspended domains for reachability"
+register_step domain-health   check_domain_health        no  "Probe suspended domains for reachability (opt-in)"
 register_step system-info     system_info                no  "Instance and software versions"
 register_step system-stats    system_stats               no  "Instance statistics"
 register_step queue-status    queue_status               no  "Sidekiq queues, retries and latency"
@@ -348,6 +356,7 @@ register_step cache-status    cache_status               no  "Redis connectivity
 
 declare -A OP_STEPS=() OP_DESC=() OP_GROUP=()
 OP_ORDER=()
+readonly OP_GROUPS="Basic Scheduled Combined Audit"
 
 register_op() {
     OP_GROUP[$1]="$2"
@@ -356,32 +365,50 @@ register_op() {
     OP_ORDER+=("$1")
 }
 
-register_op domains         Basic    "domains"           "Export and purge suspended domains"
-register_op accounts        Basic    "cull prune"        "Clean up remote accounts (cull + prune)"
-register_op media           Basic    "media"             "Remove old cached remote media"
-register_op profile-media   Basic    "profile-media"     "Remove old cached avatars and headers"
-register_op preview-cards   Basic    "preview-cards"     "Remove old preview card images"
-register_op remote-statuses Basic    "remote-statuses"   "Remove old unreferenced remote statuses"
-register_op orphaned-media  Basic    "orphaned-media"    "Remove orphaned media files"
-register_op feeds           Basic    "feeds"             "Rebuild all feeds"
-register_op clear-cache     Basic    "clear-cache"       "Clear the Rails cache"
-register_op elasticsearch   Basic    "elasticsearch"     "Elasticsearch maintenance (search deploy)"
-register_op all-media       Combined "media profile-media preview-cards orphaned-media" \
+register_op domains         Basic     "domains"         "Export and purge suspended domains"
+register_op accounts        Basic     "cull prune"      "Clean up remote accounts (cull + prune)"
+register_op media           Basic     "media"           "Remove old cached remote media"
+register_op profile-media   Basic     "profile-media"   "Remove old cached avatars and headers"
+register_op preview-cards   Basic     "preview-cards"   "Remove old preview card images"
+register_op remote-statuses Basic     "remote-statuses" "Remove old unreferenced remote statuses"
+register_op orphaned-media  Basic     "orphaned-media"  "Remove orphaned media files"
+register_op feeds           Basic     "feeds"           "Rebuild all feeds"
+register_op clear-cache     Basic     "clear-cache"     "Clear the Rails cache"
+register_op elasticsearch   Basic     "elasticsearch"   "Elasticsearch maintenance (search deploy)"
+
+# Presets by how often the work is worth doing. Each one includes the one
+# before it, so a single cron line per cadence is enough.
+readonly DAILY_STEPS="media profile-media preview-cards"
+readonly WEEKLY_STEPS="$DAILY_STEPS prune remote-statuses orphaned-media"
+readonly MONTHLY_STEPS="$WEEKLY_STEPS cull elasticsearch"
+readonly FULL_STEPS="domains $MONTHLY_STEPS feeds clear-cache"
+register_op daily           Scheduled "$DAILY_STEPS"    "Cached media, avatars and preview cards"
+register_op weekly          Scheduled "$WEEKLY_STEPS"   "Daily + prune, remote statuses, orphaned media"
+register_op monthly         Scheduled "$MONTHLY_STEPS"  "Weekly + cull and search index maintenance"
+
+register_op maintenance     Combined  "$WEEKLY_STEPS"   "Alias of --weekly"
+register_op all-media       Combined  "media profile-media preview-cards orphaned-media" \
     "All media operations"
-register_op maintenance     Combined "cull prune media profile-media preview-cards remote-statuses orphaned-media elasticsearch feeds" \
-    "Standard maintenance operations"
-register_op full            Combined "domains cull prune media profile-media preview-cards remote-statuses orphaned-media elasticsearch feeds clear-cache" \
-    "Complete cleanup (all operations)"
-register_op deep-cleanup    Combined "domains cull prune media profile-media preview-cards remote-statuses orphaned-media elasticsearch feeds clear-cache" \
-    "Alias of --full"
-register_op account-cleanup Enhanced "inactive-list inactive-delete cull prune" \
-    "Inactive local accounts + cull + prune"
-register_op media-audit     Enhanced "media-usage orphans-preview orphaned-media media profile-media preview-cards" \
-    "Media usage + orphan preview + cleanup"
-register_op domain-audit    Enhanced "domain-list domain-health domains" \
-    "Domain block list + health + purge"
-register_op system-health   Enhanced "system-info system-stats queue-status cache-status" \
-    "Instance info, stats, queues and cache"
+register_op full            Combined  "$FULL_STEPS"     "Every cleanup operation"
+register_op deep-cleanup    Combined  "$FULL_STEPS"     "Alias of --full"
+register_op account-cleanup Combined  "inactive-list inactive-delete cull prune" \
+    "Inactive local accounts (deletion opt-in) + cull + prune"
+
+register_op media-audit     Audit     "media-usage orphans-preview" \
+    "Media usage and orphan preview (read-only)"
+register_op domain-audit    Audit     "domain-list domain-health" \
+    "Domain block list, probe with --probe-domains (read-only)"
+register_op system-health   Audit     "system-info system-stats queue-status cache-status" \
+    "Instance info, stats, queues and cache (read-only)"
+
+step_is_destructive() {
+    local flag="${STEP_DESTRUCTIVE[$1]}"
+    case "$flag" in
+        yes) return 0 ;;
+        no)  return 1 ;;
+        *)   [[ "${!flag}" == "true" ]] ;;
+    esac
+}
 
 is_operation() { [[ -n "${OP_STEPS[$1]:-}" ]]; }
 is_step()      { [[ -n "${STEP_FN[$1]:-}" ]]; }
@@ -418,7 +445,7 @@ build_plan() {
 
 operations_table() {
     local group op
-    for group in Basic Combined Enhanced; do
+    for group in $OP_GROUPS; do
         printf '    %s:\n' "$group"
         for op in "${OP_ORDER[@]}"; do
             [[ "${OP_GROUP[$op]}" == "$group" ]] || continue
@@ -432,7 +459,7 @@ destructive_operations() {
     local op step line="    "
     for op in "${OP_ORDER[@]}"; do
         for step in ${OP_STEPS[$op]}; do
-            if [[ "${STEP_DESTRUCTIVE[$step]}" == "yes" ]]; then
+            if [[ "${STEP_DESTRUCTIVE[$step]}" != "no" ]]; then
                 if (( ${#line} + ${#op} + 4 > 78 )); then
                     printf '%s\n' "${line% }"
                     line="    "
@@ -485,6 +512,9 @@ RETENTION AND TUNING:
     --preview-cards-days N   Preview cards retention days (default: $DEFAULT_PREVIEW_CARDS_DAYS)
     --statuses-days N        Remote statuses retention days (default: $DEFAULT_STATUSES_DAYS)
     --inactive-days N        Inactive threshold, days (default: $DEFAULT_INACTIVE_DAYS)
+    --max-deletions N        Refuse to delete more inactive accounts than this
+                             in one run (default: $DEFAULT_MAX_DELETIONS)
+    --probe-timeout SECONDS  Total time limit for --probe-domains (default: $DEFAULT_PROBE_TIMEOUT)
     --domain-batch N         Domains per tootctl invocation (default: $DEFAULT_DOMAIN_BATCH)
 
 OPERATION MODIFIERS:
@@ -506,6 +536,13 @@ OPERATION MODIFIERS:
     --es-batch-size N        Elasticsearch: import batch size
     --es-reset               Elasticsearch: reset the index stash, forcing every
                              index to be erased and rebuilt
+    --delete-inactive-local  Account cleanup: actually delete inactive local
+                             accounts (otherwise they are only listed). Staff,
+                             bots, recent posters and recent API users are kept
+    --deletion-log PATH      Where deleted handles are recorded (default:
+                             deleted-accounts.log, mode 0600)
+    --probe-domains          Domain audit: probe suspended domains over HTTPS
+                             through Mastodon's own HTTP client
 
 OPERATIONS:
 $(operations_table)
@@ -529,11 +566,13 @@ EXIT CODES:
     3 another run holds the lock
 
 EXAMPLES:
-    $0 --dry-run --full
+    $0 --dry-run --weekly
+    $0 --daily --yes --quiet
     $0 --media --preview-cards --yes
-    $0 --maintenance --skip remote-statuses,feeds --yes --log-file
+    $0 --monthly --skip elasticsearch --yes --log-file
     $0 --exec "docker compose exec -T web" --system-health
-    $0 --media-days 60 --profile-media-days 60 --maintenance --yes
+    $0 --account-cleanup --dry-run
+    $0 --domain-audit --probe-domains
 
 EOF
 }
@@ -548,7 +587,7 @@ list_operations() {
     local group op step marker
     echo "Available Operations"
     echo
-    for group in Basic Combined Enhanced; do
+    for group in $OP_GROUPS; do
         printf '%s Operations:\n' "$group"
         for op in "${OP_ORDER[@]}"; do
             [[ "${OP_GROUP[$op]}" == "$group" ]] || continue
@@ -560,7 +599,7 @@ list_operations() {
     echo "Steps (for --skip):"
     for step in "${STEP_ORDER[@]}"; do
         marker="   "
-        [[ "${STEP_DESTRUCTIVE[$step]}" == "yes" ]] && marker="[!]"
+        [[ "${STEP_DESTRUCTIVE[$step]}" != "no" ]] && marker="[!]"
         printf '  %-18s %s %s\n' "$step" "$marker" "${STEP_DESC[$step]}"
     done
     echo
@@ -589,6 +628,8 @@ declare -A SETTING_TYPE=(
     [DOMAIN_BATCH]=int
     [STEP_TIMEOUT]=int
     [ES_BATCH_SIZE]=int
+    [MAX_DELETIONS]=int
+    [PROBE_TIMEOUT]=int
     [DOMAIN_SEVERITY]="enum suspend all"
     [NOTIFY_MODE]="enum json healthchecks"
     [ES_ONLY]="list instances accounts tags statuses public_statuses"
@@ -601,6 +642,8 @@ declare -A SETTING_TYPE=(
     [SKIP_MEDIA_REMOVE]=bool
     [FEEDS_SKIP_FILLED]=bool
     [ES_RESET]=bool
+    [DELETE_INACTIVE_LOCAL]=bool
+    [PROBE_DOMAINS]=bool
     [NICE]=bool
     [QUIET]=bool
     [VERBOSE]=bool
@@ -610,6 +653,7 @@ declare -A SETTING_TYPE=(
     [JSON_SUMMARY]=str
     [NOTIFY_URL]=str
     [LOCK_FILE]=str
+    [DELETION_LOG]=str
     [SKIP]=skip
 )
 
@@ -918,15 +962,13 @@ run_logged() {
     local description="$1"
     shift
 
+    # Quiet: output goes only to the log (or nowhere). Otherwise it goes to
+    # the terminal, and to the log too when there is one.
     local exit_code=0
-    if [[ -n "$LOG_FILE" ]]; then
-        if [[ "$QUIET" == "true" ]]; then
-            "$@" </dev/null >> "$LOG_FILE" 2>&1 || exit_code=$?
-        else
-            "$@" </dev/null 2>&1 | tee -a "$LOG_FILE" || exit_code=$?
-        fi
-    elif [[ "$QUIET" == "true" ]]; then
-        "$@" </dev/null >/dev/null 2>&1 || exit_code=$?
+    if [[ "$QUIET" == "true" ]]; then
+        "$@" </dev/null >> "${LOG_FILE:-/dev/null}" 2>&1 || exit_code=$?
+    elif [[ -n "$LOG_FILE" ]]; then
+        "$@" </dev/null 2>&1 | tee -a "$LOG_FILE" || exit_code=$?
     else
         "$@" </dev/null 2>&1 || exit_code=$?
     fi
@@ -1068,7 +1110,7 @@ check_prerequisites() {
 confirm_plan() {
     local step destructive=()
     for step in "${PLAN[@]}"; do
-        [[ "${STEP_DESTRUCTIVE[$step]}" == "yes" ]] && destructive+=("$step")
+        step_is_destructive "$step" && destructive+=("$step")
     done
 
     (( ${#destructive[@]} == 0 )) && return 0
@@ -1410,53 +1452,124 @@ runner_step() {
     return 0
 }
 
+# Ruby shared by the listing and deletion steps, so both always agree on who
+# is eligible. An account is only a candidate when every signal says it is
+# abandoned:
+#   - no web sign-in within the threshold; COALESCE makes a never-signed-in
+#     account wait the threshold from registration instead of being eligible
+#     at once
+#   - not disabled, suspended, a bot, or holding any role (owner, admin,
+#     moderator or custom roles)
+#   - no status posted within the threshold
+#   - no OAuth token used within the threshold (apps and bots that post
+#     through the API never sign in on the web)
+inactive_candidates_ruby() {
+    cat <<RUBY
+        cutoff = ${INACTIVE_DAYS}.days.ago
+        # Users with a token used within the threshold are excluded in SQL (one
+        # subquery, not one query per user). Revoked tokens count too: recent
+        # use is recent activity. NULL owners (client-credential tokens) are
+        # filtered out, since NOT IN against a NULL would match nobody.
+        recent_api = Doorkeeper::AccessToken.where('last_used_at > ?', cutoff)
+                                            .where.not(resource_owner_id: nil)
+                                            .select(:resource_owner_id)
+        scope  = User.where('COALESCE(current_sign_in_at, created_at) < ?', cutoff)
+                     .where(disabled: false, role_id: nil)
+                     .where.not(id: recent_api)
+                     .includes(account: :account_stat)
+        # Remaining checks read preloaded attributes, so they add no queries.
+        candidates = scope.find_each.select do |u|
+          a = u.account
+          next false if a.nil? || a.bot? || a.suspended?
+          (a.account_stat&.last_status_at || Time.at(0)) <= cutoff
+        end
+RUBY
+}
+
 list_inactive_accounts() {
     print_header "Listing Inactive Accounts"
-    print_info "Accounts with no sign-in within $INACTIVE_DAYS days"
+    print_info "Local accounts with no sign-in, post or API use within $INACTIVE_DAYS days"
+    print_info "Staff, bots, suspended and disabled accounts are never included"
 
     runner_step "list inactive accounts" "# mm:inactive-list
-        cutoff = $INACTIVE_DAYS.days.ago
-        # COALESCE: a never-signed-in account must still be older than the cutoff.
-        # Without this, every account that has not yet logged in is eligible
-        # regardless of when it registered.
-        scope  = User.where('COALESCE(current_sign_in_at, created_at) < ?', cutoff)
-        scope  = scope.where(disabled: false).includes(:account)
-        count  = 0
-        scope.find_each do |u|
-            next if u.account.nil?
-            puts format('%-30s %s', u.account.acct, u.current_sign_in_at || 'never')
-            count += 1
+$(inactive_candidates_ruby)
+        candidates.each do |u|
+          puts format('%-30s %s', u.account.acct, u.current_sign_in_at || 'never signed in')
         end
-        puts \"Total inactive: #{count}\"
+        puts \"Total inactive: #{candidates.size}\"
     "
 }
 
 delete_inactive_accounts() {
     print_header "Deleting Inactive Accounts"
-    print_warning "Permanently deletes local accounts with no sign-in within $INACTIVE_DAYS days"
 
-    local dry="false"
-    [[ "$DRY_RUN" == "true" ]] && dry="true"
+    local dry="$DRY_RUN"
+    if [[ "$DELETE_INACTIVE_LOCAL" != "true" ]]; then
+        if [[ "$DRY_RUN" != "true" ]]; then
+            mark_skipped "Not deleting the inactive accounts shown above; pass --delete-inactive-local (with --yes) to delete them"
+            return 0
+        fi
+        print_info "Preview only; deletion also needs --delete-inactive-local"
+    fi
+    print_warning "Deletion is permanent. At most $MAX_DELETIONS account(s) per run (--max-deletions)."
 
-    runner_step "delete inactive accounts" "# mm:inactive-delete
-        cutoff = $INACTIVE_DAYS.days.ago
-        dry    = ($dry)
-        scope  = User.where('COALESCE(current_sign_in_at, created_at) < ?', cutoff)
-        scope  = scope.where(disabled: false).includes(:account)
-        count  = 0
-        scope.find_each do |u|
-            next if u.account.nil?
-            puts \"#{dry ? '[DRY RUN] would delete' : 'Deleting'} #{u.account.acct}\"
-            unless dry
-              # reserve_username is left at its default (true) so the local
-              # handle is not released for reuse; Mastodon's own accounts delete
-              # command behaves the same way.
-              DeleteAccountService.new.call(u.account, reserve_email: false)
-            end
-            count += 1
+    # The Ruby side refuses the whole batch above the limit, so a wrong
+    # threshold cannot wipe out a large part of the instance in one run.
+    local output="" rc=0 line count=0
+    output=$(rails_runner "# mm:inactive-delete
+$(inactive_candidates_ruby)
+        dry = ($dry)
+        if candidates.size > $MAX_DELETIONS && !dry
+          puts \"ABORT: #{candidates.size} candidates exceed --max-deletions $MAX_DELETIONS\"
+          exit 3
         end
-        puts \"#{dry ? 'Would delete' : 'Deleted'} #{count} inactive account(s)\"
-    "
+        candidates.each do |u|
+          if dry
+            puts \"[DRY RUN] would delete #{u.account.acct}\"
+          else
+            # reserve_username stays at its default (true) so the handle is not
+            # released for reuse, matching tootctl accounts delete.
+            DeleteAccountService.new.call(u.account, reserve_email: false)
+            puts \"DELETED #{u.account.acct}\"
+          end
+        end
+        puts \"#{dry ? 'Would delete' : 'Deleted'} #{candidates.size} inactive account(s)\"
+    " 2>&1) || rc=$?
+    emit "$output"
+
+    # Record every deleted handle: DeleteAccountService cannot be undone, so
+    # this file is the only trail of what was removed. umask only covers a new
+    # file, so an existing log is tightened to 0600 too.
+    # A failure to record deletions fails the step: the accounts are gone, so
+    # the operator must be told the trail is incomplete.
+    local log_failed=false
+    if [[ "$output" == *$'\n'"DELETED "* || "$output" == "DELETED "* ]]; then
+        if ! { ( umask 077; : >> "$DELETION_LOG" ) && chmod 600 -- "$DELETION_LOG"; } 2>/dev/null; then
+            log_failed=true
+        fi
+    fi
+    while IFS= read -r line; do
+        if [[ "$line" == "DELETED "* ]]; then
+            count=$((count + 1))
+            if [[ "$log_failed" == "false" ]] && ! printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" \
+                    "${line#DELETED }" >> "$DELETION_LOG" 2>/dev/null; then
+                log_failed=true
+            fi
+        fi
+    done <<< "$output"
+    if [[ "$log_failed" == "true" ]]; then
+        print_error "Could not record deleted handles in $DELETION_LOG; the list above is the only record"
+        return 1
+    fi
+    if (( count > 0 )); then
+        print_info "Recorded $count deleted handle(s) in $DELETION_LOG"
+    fi
+
+    if (( rc != 0 )); then
+        print_error "Failed to delete inactive accounts"
+        return 1
+    fi
+    return 0
 }
 
 media_stats() {
@@ -1478,30 +1591,46 @@ list_domain_blocks() {
 
 check_domain_health() {
     print_header "Checking Domain Health"
-    print_info "Probing suspended domains for reachability"
+    if [[ "$PROBE_DOMAINS" != "true" ]]; then
+        mark_skipped "Not probing suspended domains; pass --probe-domains to enable"
+        return 0
+    fi
+    print_info "Probing suspended domains (up to ${PROBE_TIMEOUT}s, $CONCURRENCY at a time)"
+    print_warning "This contacts every suspended server from this host."
+
+    # Mastodon's Request class applies its proxy settings, timeouts and
+    # private-address blocking, so a blocked domain that resolves to an
+    # internal address is never contacted.
     runner_step "check domain health" "# mm:domain-health
-        require 'net/http'
-        domains = DomainBlock.where(severity: :suspend).pluck(:domain)
+        domains = DomainBlock.where(severity: :suspend).order(:domain).pluck(:domain)
         if domains.empty?
           puts 'No suspended domains to check'
           exit 0
         end
-        ok = 0
-        bad = 0
+        results  = Concurrent::Map.new
+        pool     = Concurrent::FixedThreadPool.new($CONCURRENCY)
+        deadline = Time.now + $PROBE_TIMEOUT
         domains.each do |d|
-          begin
-            uri = URI('https://' + d)
-            res = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: 5, read_timeout: 5) do |http|
-              http.request(Net::HTTP::Head.new('/'))
+          pool.post do
+            next if Time.now > deadline
+            results[d] = begin
+              Request.new(:head, \"https://#{d}/\").perform { |res| res.code.to_s }
+            rescue Mastodon::PrivateNetworkAddressError
+              'blocked (private address)'
+            rescue => e
+              \"unreachable (#{e.class.name.demodulize})\"
             end
-            puts format('%-40s %s', d, res.code)
-            ok += 1
-          rescue => e
-            puts format('%-40s unreachable (%s)', d, e.class)
-            bad += 1
           end
         end
-        puts \"Reachable: #{ok}, unreachable: #{bad}\"
+        pool.shutdown
+        pool.kill unless pool.wait_for_termination([deadline - Time.now, 1].max)
+        ok = 0
+        domains.each do |d|
+          status = results[d] || 'not probed (time limit)'
+          ok += 1 if status.match?(/\\A\\d/)
+          puts format('%-40s %s', d, status)
+        end
+        puts \"Reachable: #{ok}, other: #{domains.size - ok}\"
     "
 }
 
@@ -1875,13 +2004,13 @@ main() {
     setup_colors
 
     # Resolve relative output paths now, before any change into the Mastodon
-    # directory.
-    if [[ -n "$LOG_FILE" && "$LOG_FILE" != /* ]]; then
-        LOG_FILE="$PWD/$LOG_FILE"
-    fi
-    if [[ -n "$JSON_SUMMARY" && "$JSON_SUMMARY" != /* ]]; then
-        JSON_SUMMARY="$PWD/$JSON_SUMMARY"
-    fi
+    # directory, so they land where the operator ran the command.
+    local var
+    for var in LOG_FILE JSON_SUMMARY DELETION_LOG; do
+        if [[ -n "${!var}" && "${!var}" != /* ]]; then
+            printf -v "$var" '%s' "$PWD/${!var}"
+        fi
+    done
 
     build_plan
 
@@ -1965,6 +2094,9 @@ main() {
     print_info "Preview cards:         $PREVIEW_CARDS_DAYS days"
     print_info "Remote statuses:       $STATUSES_DAYS days"
     print_info "Inactive threshold:    $INACTIVE_DAYS days"
+    if in_list inactive-delete "${PLAN[@]}"; then
+        print_info "Delete inactive local: $DELETE_INACTIVE_LOCAL (max $MAX_DELETIONS, log $DELETION_LOG)"
+    fi
     print_info "Log file:              ${LOG_FILE:-none}"
     if [[ -n "$NOTIFY_URL" ]]; then
         print_info "Notify:                $NOTIFY_MODE to $(redact_url "$NOTIFY_URL")"

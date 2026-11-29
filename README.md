@@ -12,6 +12,7 @@ documentation lags the source in several places; see
 ## 📋 Table of Contents
 
 - [🚀 Features](#-features)
+- [⬆️ Upgrading to 3.0](#️-upgrading-to-30)
 - [📋 Prerequisites](#-prerequisites)
 - [🛠️ Installation](#️-installation)
 - [📖 Usage](#-usage)
@@ -34,7 +35,9 @@ documentation lags the source in several places; see
 - ✅ Honest exit codes: a failed step fails the run, and "already running" has its own code
 - ✅ `--dry-run` with real previews where Mastodon supports them
 - ✅ One confirmation per run for destructive work, `--yes` for automation
+- ✅ `--daily`, `--weekly` and `--monthly` presets, one cron line per cadence
 - ✅ Combine operations in one run, skip individual steps
+- ✅ Read-only audits; inactive local account deletion is opt-in with safety rails
 - ✅ Source installs (`bin/tootctl`), PATH installs, and Docker (`--exec`)
 - ✅ Config file and `MM_*` environment variables, parsed and never executed
 - ✅ Webhook notifications (JSON or Healthchecks-style) and a JSON run summary
@@ -42,6 +45,26 @@ documentation lags the source in several places; see
 - ✅ Storage-driver detection before orphan media removal (filesystem and S3)
 - ✅ Elasticsearch / OpenSearch index maintenance with per-index control
 - ✅ Version and `RAILS_ENV` checks at startup, in a single Rails boot
+
+## ⬆️ Upgrading to 3.0
+
+Version 3.0 changes defaults and what some operations do. Before upgrading a
+scheduled job, check these:
+
+| Change | Before | Now | To keep the old behaviour |
+|---|---|---|---|
+| `--maintenance` | accounts, media, statuses, orphans, search, feeds | alias of `--weekly` (no cull, search or feeds) | `--weekly --elasticsearch --feeds --accounts`, or use `--monthly` |
+| `--concurrency` default | 16 | 5 (Mastodon's default) | `--concurrency 16` or `CONCURRENCY=16` |
+| `--statuses-days` default | 30 | 90 (Mastodon's default) | `--statuses-days 30` |
+| `--inactive-days` default | 365 | 730 | `--inactive-days 365` |
+| `--account-cleanup` | deleted inactive local accounts | lists them; deletes only with `--delete-inactive-local` | add `--delete-inactive-local` |
+| `--media-audit` | also deleted orphans and old media | read-only | `--media-audit --all-media --yes` |
+| `--domain-audit` | probed and purged domains | read-only list; probe with `--probe-domains` | `--domain-audit --probe-domains --domains --yes` |
+| `--domains` | purged every block, including silenced and noop | only `suspend` blocks | `--severity all` adds silenced (noop is never purged) |
+| Exit codes | 0 or 1 | 0, 1, 2 (usage), 3 (locked) | treat 3 as "already running" |
+| Lock file | `$TMPDIR/mastodon-maintenance.lock` | see [Run locking](#run-locking) | `MM_LOCK_FILE=...` |
+
+Do a `--dry-run` of each scheduled job after upgrading.
 
 ## 📋 Prerequisites
 
@@ -58,17 +81,23 @@ documentation lags the source in several places; see
 
 ## 🛠️ Installation
 
-1. **Download the script**
+1. **Download a release and verify it**
+
+   Releases attach `clean.sh` and a `SHA256SUMS` file. Pinning a release means
+   an update never reaches your server unreviewed.
 
    ```bash
-   wget -O clean.sh https://raw.githubusercontent.com/johndotpub/mastodon-maintenance/main/clean.sh
+   VERSION=v3.0.0
+   BASE=https://github.com/johndotpub/mastodon-maintenance/releases/download/$VERSION
+   wget "$BASE/clean.sh" "$BASE/SHA256SUMS"
+   sha256sum -c SHA256SUMS
    chmod +x clean.sh
    ```
 
-   Or with curl:
+   The development version is on `main`:
 
    ```bash
-   curl -fsSLo clean.sh https://raw.githubusercontent.com/johndotpub/mastodon-maintenance/main/clean.sh
+   wget -O clean.sh https://raw.githubusercontent.com/johndotpub/mastodon-maintenance/main/clean.sh
    ```
 
 2. **Verify it runs** (works outside a Mastodon directory)
@@ -101,6 +130,19 @@ documentation lags the source in several places; see
 ./clean.sh [OPTIONS] OPERATION [OPERATION...]
 ```
 
+### Scheduled Presets
+
+Most instances only need these. Each preset includes the one before it:
+
+```bash
+./clean.sh --daily --yes      # cached remote media, avatars and preview cards
+./clean.sh --weekly --yes     # daily + prune accounts, remote statuses, orphaned media
+./clean.sh --monthly --yes    # weekly + cull dead accounts, search index maintenance
+```
+
+`accounts cull` contacts every remote account not updated in the last week, and
+`search deploy` re-imports every index, which is why both are monthly.
+
 ### Basic Operations
 
 ```bash
@@ -123,17 +165,17 @@ several operations runs once:
 
 ```bash
 ./clean.sh --media --preview-cards --yes
-./clean.sh --accounts --maintenance --yes     # cull and prune still run once
-./clean.sh --maintenance --skip remote-statuses,feeds --yes
+./clean.sh --accounts --weekly --yes          # prune still runs once
+./clean.sh --monthly --skip elasticsearch --yes
 ./clean.sh --list-operations                  # every operation and its steps
 ```
 
 ### Previewing Changes
 
 ```bash
-./clean.sh --dry-run --full
+./clean.sh --dry-run --weekly
 ./clean.sh --dry-run --domains
-./clean.sh --dry-run --media
+./clean.sh --dry-run --account-cleanup
 ```
 
 `--dry-run` behaves in one of two ways depending on the underlying command:
@@ -152,13 +194,13 @@ A dry run never writes or deletes files of its own.
 ```bash
 # Custom concurrency and retention
 ./clean.sh --concurrency 8 --domains
-./clean.sh --media-days 60 --profile-media-days 60 --maintenance --yes
+./clean.sh --media-days 60 --profile-media-days 60 --weekly --yes
 
 # Lower priority and a hard per-command limit
-./clean.sh --maintenance --yes --nice --step-timeout 7200
+./clean.sh --weekly --yes --nice --step-timeout 7200
 
 # Quiet cron output, full detail in the log
-./clean.sh --maintenance --yes --quiet --log-file /var/log/mm.log
+./clean.sh --weekly --yes --quiet --log-file /var/log/mm.log
 ```
 
 ## 🔧 Available Operations
@@ -172,29 +214,40 @@ A dry run never writes or deletes files of its own.
 | `--media` | Remove cached remote media | 90 days |
 | `--profile-media` | Remove cached remote avatars and headers | 90 days |
 | `--preview-cards` | Remove cached preview card images | 30 days |
-| `--remote-statuses` | Remove unreferenced remote statuses | 30 days |
+| `--remote-statuses` | Remove unreferenced remote statuses | 90 days |
 | `--orphaned-media` | Remove media files with no database record | n/a |
 | `--feeds` | Rebuild home and list feeds | n/a |
 | `--clear-cache` | Clear the Rails cache | n/a |
 | `--elasticsearch` | Run `tootctl search deploy` | n/a |
 
+### Scheduled Presets
+
+| Operation | Steps |
+|---|---|
+| `--daily` | media, profile-media, preview-cards |
+| `--weekly` | daily + prune, remote-statuses, orphaned-media |
+| `--monthly` | weekly + cull, elasticsearch |
+
 ### Combined Operations
 
-| Operation | Includes |
+| Operation | Steps |
 |---|---|
-| `--all-media` | media, profile media, preview cards, orphaned media |
-| `--maintenance` | accounts, media, profile media, preview cards, remote statuses, orphaned media, elasticsearch, feeds |
-| `--full` | everything in `--maintenance`, plus domains and cache clear |
+| `--maintenance` | alias of `--weekly` |
+| `--all-media` | media, profile-media, preview-cards, orphaned-media |
+| `--full` | domains + monthly + feeds, clear-cache |
 | `--deep-cleanup` | alias of `--full` |
+| `--account-cleanup` | inactive-list, inactive-delete (opt-in), cull, prune |
 
-### Enhanced Operations
+### Audits (read-only)
 
-| Operation | Includes |
+| Operation | Steps |
 |---|---|
-| `--account-cleanup` | inactive account listing and deletion, cull, prune |
-| `--media-audit` | media usage, orphan preview, orphan removal, media cleanup |
-| `--domain-audit` | domain block listing, reachability check, export, purge |
-| `--system-health` | instance info, statistics, queue status, cache status |
+| `--media-audit` | media-usage, orphans-preview |
+| `--domain-audit` | domain-list, domain-health (with `--probe-domains`) |
+| `--system-health` | system-info, system-stats, queue-status, cache-status |
+
+Audits never change anything, need no `--yes`, and run normally during
+`--dry-run`. Run `./clean.sh --list-operations` for the authoritative list.
 
 ### Operation Modifiers
 
@@ -212,6 +265,11 @@ A dry run never writes or deletes files of its own.
 | `--es-only LIST` | elasticsearch | Only these indices: `instances,accounts,tags,statuses,public_statuses` |
 | `--es-batch-size N` | elasticsearch | Import batch size |
 | `--es-reset` | elasticsearch | Erase and rebuild every index from scratch |
+| `--delete-inactive-local` | account-cleanup | Actually delete inactive local accounts |
+| `--max-deletions N` | account-cleanup | Refuse to delete more than N in one run (default 25) |
+| `--deletion-log PATH` | account-cleanup | Audit file of deleted handles (default `deleted-accounts.log`) |
+| `--probe-domains` | domain-audit | Probe suspended domains over HTTPS |
+| `--probe-timeout SECONDS` | domain-audit | Total time limit for the probe (default 300) |
 
 ## ⚙️ Configuration
 
@@ -219,12 +277,12 @@ A dry run never writes or deletes files of its own.
 
 | Option | Default | Notes |
 |---|---|---|
-| `--concurrency N` | 16 | 1 to 32. Each command opens up to N+1 database connections |
+| `--concurrency N` | 5 | 1 to 32. Mastodon's default. Each command opens up to N+1 database connections |
 | `--media-days N` | 90 | Media retention |
 | `--profile-media-days N` | 90 | Avatar/header retention |
 | `--preview-cards-days N` | 30 | Mastodon recommends at least 14 days |
-| `--statuses-days N` | 30 | Upstream default is 90 |
-| `--inactive-days N` | 365 | Inactive account threshold |
+| `--statuses-days N` | 90 | Mastodon's default |
+| `--inactive-days N` | 730 | Inactive local account threshold |
 | `--domain-batch N` | 25 | Domains per `tootctl` call |
 | `--mastodon-dir DIR` | current directory | Directory holding `bin/tootctl` |
 | `--exec PREFIX` | none | e.g. `docker compose exec -T web` |
@@ -249,7 +307,8 @@ range check.
 parallel resizes its own database pool to `concurrency + 1` and its Redis pool
 to `concurrency`. Keep `CONCURRENCY + 1` comfortably below Postgres
 `max_connections` (or your PgBouncer pool size) minus what Puma and Sidekiq
-already hold. If you do not know those numbers, start low.
+already hold. The default of 5 is safe for any instance; raise it once you
+know your headroom.
 
 ### Config File and Environment
 
@@ -318,8 +377,12 @@ Both approaches work; pick whichever matches your policy.
 install -m 755 clean.sh /usr/local/bin/mastodon-maintenance
 install -m 644 contrib/systemd/mastodon-maintenance@.* /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now mastodon-maintenance@maintenance.timer
+systemctl enable --now mastodon-maintenance@weekly.timer
 ```
+
+For daily and monthly runs, enable `mastodon-maintenance@daily.timer` and
+`mastodon-maintenance@monthly.timer` and set their `OnCalendar` with
+`systemctl edit` (the timer file shows how).
 
 The service treats exit code 3 (another run holds the lock) as success.
 
@@ -341,10 +404,10 @@ or `skipped`) and duration.
 Example JSON:
 
 ```json
-{"script":"Mastodon Cleanup Script","version":"2.0.0","host":"mastodon",
- "mastodon_version":"4.7.6","operations":["maintenance"],"dry_run":false,
+{"script":"Mastodon Cleanup Script","version":"3.0.0","host":"mastodon",
+ "mastodon_version":"4.7.6","operations":["weekly"],"dry_run":false,
  "exit_code":0,"success":true,"started_at":1764400000,"duration_seconds":812,
- "steps":[{"name":"cull","status":"ok","duration_seconds":95}]}
+ "steps":[{"name":"media","status":"ok","duration_seconds":95}]}
 ```
 
 ### Exit Codes
@@ -418,8 +481,8 @@ with mode `0600`.
 
 ## 🚨 Destructive Operations
 
-Every operation except `--feeds` and `--system-health` deletes or rebuilds
-data, and requires `--yes` when stdin is not a TTY:
+Every operation except `--feeds` and the audits deletes or rebuilds data, and
+requires `--yes` when stdin is not a TTY:
 
 | Operation | What is destroyed |
 |---|---|
@@ -432,12 +495,31 @@ data, and requires `--yes` when stdin is not a TTY:
 | `--orphaned-media` | Files with no database record |
 | `--clear-cache` | Rails cache contents in Redis |
 | `--elasticsearch` | Search indices may be rebuilt |
+| `--daily`, `--weekly`, `--monthly` | Everything in the preset (see Scheduled Presets) |
 | `--all-media` | All of the media rows above, plus orphaned files |
-| `--maintenance` | Everything in its group (see Combined Operations) |
+| `--maintenance` | Same as `--weekly` |
 | `--full`, `--deep-cleanup` | Everything above |
-| `--account-cleanup` | Local accounts inactive beyond the threshold |
-| `--media-audit` | Orphaned files and old media |
-| `--domain-audit` | Purges suspended domains (silenced too with `--severity all`) |
+| `--account-cleanup` | Remote accounts (cull, prune); local accounts only with `--delete-inactive-local` |
+
+### Inactive Local Accounts
+
+`--account-cleanup` always lists inactive local accounts. It deletes them only
+with **both** `--delete-inactive-local` and `--yes` (or a typed confirmation).
+An account qualifies only when every signal says it is abandoned:
+
+- no web sign-in within `--inactive-days` (730 by default); an account that never
+  signed in counts from its registration date
+- no status posted within that period
+- no OAuth token used within that period, so apps and bots that post through
+  the API are kept
+- not disabled, suspended, a bot, or holding any role (owner, admin, moderator,
+  or a custom role)
+
+If more accounts qualify than `--max-deletions` (25 by default), nothing is
+deleted and the step fails, so a wrong threshold cannot remove a large part of
+the instance. Every deleted handle is appended with a timestamp to
+`--deletion-log` (mode `0600`), because deletion cannot be undone. Preview with
+`--account-cleanup --dry-run` first.
 
 Three behaviours are worth understanding before using `--domains`:
 
@@ -451,6 +533,17 @@ Three behaviours are worth understanding before using `--domains`:
   `DomainBlock` records are kept, which is what prevents the domain from
   re-federating. Enabling this flag deletes the blocks too, which removes that
   protection. Only use it when you intend to stop blocking the domain.
+
+### Domain Probing
+
+`--domain-audit --probe-domains` sends one HTTPS `HEAD` request to every
+suspended domain and reports the status. It is opt-in because it contacts
+servers you blocked, from your instance's address. Requests go through
+Mastodon's own HTTP client, so they follow its proxy settings and timeouts and
+never reach private network addresses. Probes run `--concurrency` at a time
+within `--probe-timeout` seconds overall.
+
+### Batching
 
 `--domains` batches domains into single `tootctl` invocations. If a batch
 fails, the batch is retried one domain at a time so the failing entries are
@@ -477,6 +570,8 @@ Read-only, so it also runs during `--dry-run`. It reports:
 - **Minimum**: Mastodon 4.7.3. The script checks this at startup and refuses to
   run on older releases, because several flags it uses do not exist there.
 - **Tested**: 4.7.3 through 4.7.6
+- **5.0**: release candidates exist. The version check warns on releases newer
+  than the tested one; dry-run before automating on 5.0.
 
 The published `tootctl` documentation at <https://docs.joinmastodon.org/admin/tootctl/>
 does not yet describe every command and flag present in the source. Where the
@@ -511,6 +606,11 @@ This is free and unencumbered software released into the public domain under the
 ## 🔄 Version History
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
+
+### v3.0.0
+
+Safety, features and new defaults. Read [Upgrading to 3.0](#️-upgrading-to-30)
+before updating scheduled jobs.
 
 ### v2.0.0
 

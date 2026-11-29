@@ -95,13 +95,13 @@ run_clean() {
 # ---------------------------------------------------------------------------
 
 @test "composite operation with a failing step exits non-zero" {
-    export MM_STUB_FAIL="accounts cull"
+    export MM_STUB_FAIL="accounts prune"
     run_clean --maintenance --yes
     [ "$RC" -eq 1 ]
 }
 
 @test "composite operation reports incomplete rather than success" {
-    export MM_STUB_FAIL="accounts cull"
+    export MM_STUB_FAIL="accounts prune"
     run_clean --maintenance --yes
     [[ "$OUT" == *"did not complete successfully"* ]]
     [[ "$OUT" != *"Cleanup completed successfully!"* ]]
@@ -138,8 +138,8 @@ run_clean() {
 }
 
 @test "--media-audit propagates a failure" {
-    export MM_STUB_FAIL="media remove"
-    run_clean --media-audit --yes
+    export MM_STUB_FAIL="media usage"
+    run_clean --media-audit
     [ "$RC" -eq 1 ]
 }
 
@@ -149,10 +149,10 @@ run_clean() {
     [ "$RC" -eq 1 ]
 }
 
-@test "--domain-audit propagates a purge failure" {
-    export MM_STUB_FAIL="domains purge"
-    run_clean --domain-audit --yes
-    [ "$RC" -eq 1 ]
+@test "--domain-audit is read-only and never purges" {
+    run_clean --domain-audit
+    [ "$RC" -eq 0 ]
+    [[ "$OUT" != *"domains purge"* ]]
 }
 
 @test "--full propagates a failure" {
@@ -162,21 +162,21 @@ run_clean() {
 }
 
 @test "--maintenance propagates a failure in its last step" {
-    export MM_STUB_FAIL="feeds build"
+    export MM_STUB_FAIL="media remove-orphans"
     run_clean --maintenance --yes
     [ "$RC" -eq 1 ]
 }
 
 @test "--maintenance propagates a failure in its first step" {
-    export MM_STUB_FAIL="accounts cull"
+    export MM_STUB_FAIL="media remove --days"
     run_clean --maintenance --yes
     [ "$RC" -eq 1 ]
 }
 
 @test "a failing step does not stop later steps from running" {
-    export MM_STUB_FAIL="accounts cull"
+    export MM_STUB_FAIL="media remove --days"
     run_clean --maintenance --yes
-    [[ "$OUT" == *"feeds build"* ]]
+    [[ "$OUT" == *"media remove-orphans"* ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -432,8 +432,9 @@ run_clean() {
 
 @test "inactive account scope requires an age check for never-signed-in users" {
     # A bare `current_sign_in_at IS NULL` would make every new account eligible.
+    # One shared scope serves both the listing and the deletion.
     run grep -c "COALESCE(current_sign_in_at, created_at)" "$SCRIPT"
-    [ "$output" -ge 2 ]
+    [ "$output" -eq 1 ]
 }
 
 @test "inactive account scope has no bare NULL-only branch" {

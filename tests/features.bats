@@ -133,11 +133,11 @@ SH
 }
 
 @test "--skip removes a step from the plan" {
-    run_clean --maintenance --skip feeds,remote-statuses --yes
+    run_clean --monthly --skip cull,remote-statuses --yes
     [ "$RC" -eq 0 ]
-    [[ "$OUT" != *"feeds build"* ]]
+    [[ "$OUT" != *"accounts cull"* ]]
     [[ "$OUT" != *"statuses remove"* ]]
-    [[ "$OUT" == *"accounts cull"* ]]
+    [[ "$OUT" == *"accounts prune"* ]]
 }
 
 @test "--skip rejects unknown step names" {
@@ -273,24 +273,24 @@ SH
 
 @test "--preview-cards-link-only passes --link" {
     run_clean --preview-cards --preview-cards-link-only --dry-run
-    [[ "$OUT" == *"preview_cards remove --days 30 --concurrency 16 --link"* ]]
+    [[ "$OUT" == *"preview_cards remove --days 30 --concurrency 5 --link"* ]]
 }
 
 @test "--skip-media-remove is passed to statuses remove" {
     run_clean --remote-statuses --skip-media-remove --yes
-    [[ "$OUT" == *"statuses remove --days 30 --skip-media-remove"* ]]
+    [[ "$OUT" == *"statuses remove --days 90 --skip-media-remove"* ]]
 }
 
 @test "--feeds-skip-filled passes --skip-filled-timelines" {
     run_clean --feeds --feeds-skip-filled
-    [[ "$OUT" == *"feeds build --all --concurrency 16 --skip-filled-timelines"* ]]
+    [[ "$OUT" == *"feeds build --all --concurrency 5 --skip-filled-timelines"* ]]
 }
 
 @test "Elasticsearch options are passed through" {
     export MM_STUB_ES=true
     run_clean --elasticsearch --es-only accounts,statuses --es-batch-size 500 --yes
     [ "$RC" -eq 0 ]
-    [[ "$OUT" == *"search deploy --concurrency 16 --only accounts statuses --batch-size 500"* ]]
+    [[ "$OUT" == *"search deploy --concurrency 5 --only accounts statuses --batch-size 500"* ]]
     [[ "$OUT" != *"--reset-chewy"* ]]
 }
 
