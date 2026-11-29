@@ -1754,6 +1754,11 @@ pid_alive() {
 # exists, so creation and content are published in one atomic step and no
 # other run can ever observe an empty lock.
 try_create_lock() {
+    # ln into an existing directory would "succeed" by linking inside it, so
+    # a directory at the lock path is an error, not a lock.
+    if [[ -d "$LOCK_FILE" ]]; then
+        return 3
+    fi
     local tmp="$LOCK_FILE.$$.tmp" had_noclobber=false rc=0
     [[ -o noclobber ]] && had_noclobber=true
     set -C
@@ -1762,6 +1767,12 @@ try_create_lock() {
     (( rc == 0 )) || return $rc
     ln -- "$tmp" "$LOCK_FILE" 2>/dev/null || rc=1
     rm -f -- "$tmp"
+    # Verify the exact path now holds this run's PID.
+    if (( rc == 0 )); then
+        local owner=""
+        IFS= read -r owner < "$LOCK_FILE" 2>/dev/null || true
+        [[ -f "$LOCK_FILE" && "$owner" == "$$" ]] || rc=1
+    fi
     return $rc
 }
 
@@ -1771,6 +1782,11 @@ try_create_lock() {
 # before taking the guard, so a fresh lock claimed in between is never lost.
 recover_stale_lock() {
     local stale_pid="$1" guard="$LOCK_FILE.recover" current="" rc=1
+    # Recovery takes milliseconds, so a guard older than a minute was left by
+    # a run killed mid-recovery; clear it rather than refusing forever.
+    if [[ -d "$guard" ]] && [[ -n "$(find "$guard" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
+        rmdir -- "$guard" 2>/dev/null || true
+    fi
     mkdir -- "$guard" 2>/dev/null || return 1
     IFS= read -r current < "$LOCK_FILE" 2>/dev/null || true
     if [[ "$current" == "$stale_pid" ]] && ! pid_alive "$current"; then
@@ -1792,6 +1808,10 @@ acquire_lock() {
             MM_LOCK_CREATED=1
             return 0
         fi
+        if (( rc == 3 )); then
+            print_error "Lock path $LOCK_FILE is a directory; remove it or set MM_LOCK_FILE"
+            exit 1
+        fi
         if (( rc == 2 )); then
             print_error "Cannot create lock file in $(dirname -- "$LOCK_FILE"); set MM_LOCK_FILE to a writable path"
             exit 1
@@ -1805,7 +1825,7 @@ acquire_lock() {
                 continue
             fi
             if [[ -d "$LOCK_FILE.recover" ]]; then
-                print_error "Lock recovery in progress ($LOCK_FILE.recover). If no other run is active, remove it."
+                print_error "Lock recovery in progress ($LOCK_FILE.recover); it is cleared automatically after a minute."
                 exit $EXIT_LOCKED
             fi
         fi
