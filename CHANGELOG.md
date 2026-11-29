@@ -50,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `stdbuf` is no longer used. It only affects C stdio buffering, which Ruby
   does not use.
 - The operation list is defined once and the help text is generated from it.
+- Settings are defined once in a typed table that drives the flags, the config
+  file and the environment, so all three always accept the same settings and
+  validate them identically.
 - Tested Mastodon version raised to 4.7.6 (latest stable). The CLI is
   unchanged from 4.7.3 apart from an `accounts modify` option this script does
   not use.

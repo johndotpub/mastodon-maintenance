@@ -236,6 +236,7 @@ A dry run never writes or deletes files of its own.
 | `--verbose` | off | Show each command and working directory |
 | `--log-file [PATH]` | off | Append everything to a log |
 | `--json-summary PATH` | off | Write the run result as JSON |
+| `--lock-file PATH` | see [Run locking](#run-locking) | Lock file location |
 | `--notify-url URL` | off | Webhook for the run result |
 | `--notify-mode MODE` | `json` | `json` or `healthchecks` |
 | `--config PATH` | see below | Config file |
@@ -258,6 +259,12 @@ Settings are applied in this order, later sources winning:
 2. The config file
 3. `MM_*` environment variables (e.g. `MM_MEDIA_DAYS=30`)
 4. Command-line flags
+
+Every setting is available in all three forms from one definition: the flag
+`--media-days 30`, the config key `MEDIA_DAYS=30`, and the environment variable
+`MM_MEDIA_DAYS=30`. Boolean settings also take a `--no-` flag (for example
+`--no-keep-interacted`), and accept `true/false`, `yes/no`, `on/off` or `1/0`
+in the config file and environment.
 
 The config file is the first one found of `--config PATH`, `$MM_CONFIG`,
 `/etc/mastodon-maintenance.conf`, and `~/.config/mastodon-maintenance.conf`. It

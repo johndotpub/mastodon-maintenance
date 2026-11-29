@@ -76,17 +76,16 @@ ES_RESET=false
 VERBOSE=false
 QUIET=false
 COLOR_MODE="auto"
-LOG_TO_FILE=false
 LOG_FILE=""
 MASTODON_DIR=""
-EXEC_PREFIX=""
+EXEC=""
 NICE=false
 STEP_TIMEOUT=0
 NOTIFY_URL=""
 NOTIFY_MODE=$DEFAULT_NOTIFY_MODE
 JSON_SUMMARY=""
 CONFIG_FILE=""
-LOCKFILE=""
+LOCK_FILE=""
 DOMAIN_BLOCKS_FILE="domain_blocks.txt"
 
 SELECTED_OPERATIONS=()
@@ -140,7 +139,7 @@ setup_colors() {
 }
 
 log_to_file() {
-    if [[ "$LOG_TO_FILE" == "true" && -n "$LOG_FILE" ]]; then
+    if [[ -n "$LOG_FILE" ]]; then
         printf '%s\n' "$1" >> "$LOG_FILE"
     fi
 }
@@ -469,6 +468,7 @@ GENERAL OPTIONS:
     --no-color               Disable coloured output (also honours NO_COLOR)
     --log-file [PATH]        Log to file (default: cleanup_<timestamp>.log)
     --json-summary PATH      Write a JSON summary of the run to PATH
+    --lock-file PATH         Lock file location (see README for the default)
     --notify-url URL         POST the run result to URL (webhook)
     --notify-mode MODE       json (default) or healthchecks (/start, /fail pings)
     --list-operations        List operations and the steps they run
@@ -514,7 +514,8 @@ $(destructive_operations)
 
 CONFIGURATION:
     Settings are read in this order, later sources winning: built-in defaults,
-    the config file, MM_* environment variables, command-line flags.
+    the config file, MM_* environment variables, command-line flags. Every
+    setting is available in all three: --media-days, MEDIA_DAYS=, MM_MEDIA_DAYS.
     The config file is the first of --config, \$MM_CONFIG,
     /etc/mastodon-maintenance.conf, ~/.config/mastodon-maintenance.conf.
     It holds KEY=VALUE lines and is parsed, never executed. See
@@ -567,85 +568,94 @@ list_operations() {
 # Settings: config file, environment, command line
 # =============================================================================
 
-readonly SETTING_KEYS="CONCURRENCY MEDIA_DAYS PROFILE_MEDIA_DAYS PREVIEW_CARDS_DAYS
-STATUSES_DAYS INACTIVE_DAYS DOMAIN_BATCH STEP_TIMEOUT ES_BATCH_SIZE DOMAIN_SEVERITY
-INCLUDE_SUBDOMAINS PURGE_DOMAIN_BLOCKS KEEP_INTERACTED REMOVE_HEADERS_ONLY
-INCLUDE_FOLLOWS PREVIEW_CARDS_LINK_ONLY SKIP_MEDIA_REMOVE FEEDS_SKIP_FILLED
-ES_RESET ES_ONLY NICE QUIET VERBOSE MASTODON_DIR EXEC LOG_FILE JSON_SUMMARY
-NOTIFY_URL NOTIFY_MODE LOCK_FILE SKIP"
+# Every setting has exactly one entry here, keyed by the name of the global
+# that holds it. The same table drives the config file, the MM_<KEY>
+# environment variables and the command-line flag (--media-days sets
+# MEDIA_DAYS; booleans also get a --no- form), so adding a setting means one
+# line here and one default above.
+#
+# Types: int, bool, str, skip (a step list), enum (one of the listed values),
+# list (several of the listed values).
+declare -A SETTING_TYPE=(
+    [CONCURRENCY]=int
+    [MEDIA_DAYS]=int
+    [PROFILE_MEDIA_DAYS]=int
+    [PREVIEW_CARDS_DAYS]=int
+    [STATUSES_DAYS]=int
+    [INACTIVE_DAYS]=int
+    [DOMAIN_BATCH]=int
+    [STEP_TIMEOUT]=int
+    [ES_BATCH_SIZE]=int
+    [DOMAIN_SEVERITY]="enum suspend all"
+    [NOTIFY_MODE]="enum json healthchecks"
+    [ES_ONLY]="list instances accounts tags statuses public_statuses"
+    [INCLUDE_SUBDOMAINS]=bool
+    [PURGE_DOMAIN_BLOCKS]=bool
+    [KEEP_INTERACTED]=bool
+    [REMOVE_HEADERS_ONLY]=bool
+    [INCLUDE_FOLLOWS]=bool
+    [PREVIEW_CARDS_LINK_ONLY]=bool
+    [SKIP_MEDIA_REMOVE]=bool
+    [FEEDS_SKIP_FILLED]=bool
+    [ES_RESET]=bool
+    [NICE]=bool
+    [QUIET]=bool
+    [VERBOSE]=bool
+    [MASTODON_DIR]=str
+    [EXEC]=str
+    [LOG_FILE]=str
+    [JSON_SUMMARY]=str
+    [NOTIFY_URL]=str
+    [LOCK_FILE]=str
+    [SKIP]=skip
+)
 
-set_severity() {
-    case "$1" in
-        suspend|all) DOMAIN_SEVERITY="$1" ;;
-        *)
-            print_error "Invalid value for $2: '$1' (expected suspend or all)"
-            return 1
-            ;;
-    esac
+# Flags whose name is not simply the lower-case, dashed form of their key.
+declare -A FLAG_ALIAS=(
+    [severity]=DOMAIN_SEVERITY
+    [remove-headers]=REMOVE_HEADERS_ONLY
+)
+
+# flag_key NAME VAR: store the setting key for flag NAME (without --) in VAR.
+flag_key() {
+    local name="${FLAG_ALIAS[$1]:-$1}"
+    name="${name^^}"
+    printf -v "$2" '%s' "${name//-/_}"
 }
 
-set_notify_mode() {
-    case "$1" in
-        json|healthchecks) NOTIFY_MODE="$1" ;;
-        *)
-            print_error "Invalid value for $2: '$1' (expected json or healthchecks)"
-            return 1
-            ;;
-    esac
-}
-
-set_es_only() {
-    local item
-    local -a items
-    IFS=', ' read -r -a items <<< "$1"
+# parse_choice SOURCE VALUE VAR MULTI ALLOWED...: validate one (MULTI=no) or
+# several comma-separated (MULTI=yes) values against ALLOWED.
+parse_choice() {
+    local source="$1" value="$2" var="$3" multi="$4" item
+    shift 4
+    local -a items=()
+    IFS=', ' read -r -a items <<< "$value"
+    if (( ${#items[@]} == 0 )) || [[ "$multi" == "no" && ${#items[@]} -ne 1 ]]; then
+        print_error "Invalid value for $source: '$value' (expected: $*)"
+        return 1
+    fi
     for item in "${items[@]}"; do
-        case "$item" in
-            instances|accounts|tags|statuses|public_statuses) ;;
-            *)
-                print_error "Invalid index for $2: '$item'"
-                return 1
-                ;;
-        esac
+        if ! in_list "$item" "$@"; then
+            print_error "Invalid value for $source: '$item' (expected: $*)"
+            return 1
+        fi
     done
-    ES_ONLY="${items[*]}"
+    printf -v "$var" '%s' "${items[*]}"
 }
 
-# Apply one setting by its config-file key. Shared by the config file and the
-# MM_* environment variables, so both validate exactly like the flags do.
+# Validate VALUE according to the key's type and assign it.
 apply_setting() {
     local key="$1" value="$2" source="$3"
-    case "$key" in
-        CONCURRENCY)             parse_int "$source" "$value" CONCURRENCY ;;
-        MEDIA_DAYS)              parse_int "$source" "$value" MEDIA_DAYS ;;
-        PROFILE_MEDIA_DAYS)      parse_int "$source" "$value" PROFILE_MEDIA_DAYS ;;
-        PREVIEW_CARDS_DAYS)      parse_int "$source" "$value" PREVIEW_CARDS_DAYS ;;
-        STATUSES_DAYS)           parse_int "$source" "$value" STATUSES_DAYS ;;
-        INACTIVE_DAYS)           parse_int "$source" "$value" INACTIVE_DAYS ;;
-        DOMAIN_BATCH)            parse_int "$source" "$value" DOMAIN_BATCH ;;
-        STEP_TIMEOUT)            parse_int "$source" "$value" STEP_TIMEOUT ;;
-        ES_BATCH_SIZE)           parse_int "$source" "$value" ES_BATCH_SIZE ;;
-        DOMAIN_SEVERITY)         set_severity "$value" "$source" ;;
-        INCLUDE_SUBDOMAINS)      parse_bool "$source" "$value" INCLUDE_SUBDOMAINS ;;
-        PURGE_DOMAIN_BLOCKS)     parse_bool "$source" "$value" PURGE_DOMAIN_BLOCKS ;;
-        KEEP_INTERACTED)         parse_bool "$source" "$value" KEEP_INTERACTED ;;
-        REMOVE_HEADERS_ONLY)     parse_bool "$source" "$value" REMOVE_HEADERS_ONLY ;;
-        INCLUDE_FOLLOWS)         parse_bool "$source" "$value" INCLUDE_FOLLOWS ;;
-        PREVIEW_CARDS_LINK_ONLY) parse_bool "$source" "$value" PREVIEW_CARDS_LINK_ONLY ;;
-        SKIP_MEDIA_REMOVE)       parse_bool "$source" "$value" SKIP_MEDIA_REMOVE ;;
-        FEEDS_SKIP_FILLED)       parse_bool "$source" "$value" FEEDS_SKIP_FILLED ;;
-        ES_RESET)                parse_bool "$source" "$value" ES_RESET ;;
-        ES_ONLY)                 set_es_only "$value" "$source" ;;
-        NICE)                    parse_bool "$source" "$value" NICE ;;
-        QUIET)                   parse_bool "$source" "$value" QUIET ;;
-        VERBOSE)                 parse_bool "$source" "$value" VERBOSE ;;
-        MASTODON_DIR)            MASTODON_DIR="$value" ;;
-        EXEC)                    EXEC_PREFIX="$value" ;;
-        LOG_FILE)                LOG_TO_FILE=true; LOG_FILE="$value" ;;
-        JSON_SUMMARY)            JSON_SUMMARY="$value" ;;
-        NOTIFY_URL)              NOTIFY_URL="$value" ;;
-        NOTIFY_MODE)             set_notify_mode "$value" "$source" ;;
-        LOCK_FILE)               LOCKFILE="$value" ;;
-        SKIP)                    add_skip "$value" ;;
+    local type="${SETTING_TYPE[$key]:-}"
+    local -a allowed
+    read -r -a allowed <<< "${type#* }"
+    case "$type" in
+        int)    parse_int "$source" "$value" "$key" ;;
+        bool)   parse_bool "$source" "$value" "$key" ;;
+        str)    printf -v "$key" '%s' "$value" ;;
+        skip)   add_skip "$value" ;;
+        enum\ *) parse_choice "$source" "$value" "$key" no "${allowed[@]}" ;;
+        list\ *) parse_choice "$source" "$value" "$key" yes "${allowed[@]}" ;;
         *)
             print_error "Unknown setting '$key' in $source"
             return 1
@@ -713,7 +723,7 @@ load_config() {
 
 load_environment() {
     local key var
-    for key in $SETTING_KEYS; do
+    for key in "${!SETTING_TYPE[@]}"; do
         var="MM_$key"
         if [[ -n "${!var+set}" ]]; then
             apply_setting "$key" "${!var}" "$var" || exit $EXIT_USAGE
@@ -721,85 +731,58 @@ load_environment() {
     done
 }
 
-flag_int() {
-    [[ -n "${2:-}" ]] || usage_error "Invalid value for $1: ''"
-    parse_int "$1" "$2" "$3" || exit $EXIT_USAGE
-}
-
+# Flags that are not settings are handled first; every other --flag is either
+# an operation or a setting from SETTING_TYPE.
 parse_arguments() {
+    local arg key
     while (( $# > 0 )); do
-        case "$1" in
-            --dry-run)               DRY_RUN=true; shift ;;
-            --yes|-y)                ASSUME_YES=true; shift ;;
-            --include-subdomains)    INCLUDE_SUBDOMAINS=true; shift ;;
-            --no-include-subdomains) INCLUDE_SUBDOMAINS=false; shift ;;
-            --purge-domain-blocks)   PURGE_DOMAIN_BLOCKS=true; shift ;;
-            --keep-interacted)       KEEP_INTERACTED=true; shift ;;
-            --no-keep-interacted)    KEEP_INTERACTED=false; shift ;;
-            --remove-headers)        REMOVE_HEADERS_ONLY=true; shift ;;
-            --include-follows)       INCLUDE_FOLLOWS=true; shift ;;
-            --preview-cards-link-only) PREVIEW_CARDS_LINK_ONLY=true; shift ;;
-            --skip-media-remove)     SKIP_MEDIA_REMOVE=true; shift ;;
-            --feeds-skip-filled)     FEEDS_SKIP_FILLED=true; shift ;;
-            --es-reset)              ES_RESET=true; shift ;;
-            --nice)                  NICE=true; shift ;;
-            --verbose)               VERBOSE=true; shift ;;
-            --quiet|-q)              QUIET=true; shift ;;
-            --no-color)              COLOR_MODE=never; shift ;;
-            --concurrency)           flag_int "$1" "${2:-}" CONCURRENCY; shift 2 ;;
-            --media-days)            flag_int "$1" "${2:-}" MEDIA_DAYS; shift 2 ;;
-            --profile-media-days)    flag_int "$1" "${2:-}" PROFILE_MEDIA_DAYS; shift 2 ;;
-            --preview-cards-days)    flag_int "$1" "${2:-}" PREVIEW_CARDS_DAYS; shift 2 ;;
-            --statuses-days)         flag_int "$1" "${2:-}" STATUSES_DAYS; shift 2 ;;
-            --inactive-days)         flag_int "$1" "${2:-}" INACTIVE_DAYS; shift 2 ;;
-            --domain-batch)          flag_int "$1" "${2:-}" DOMAIN_BATCH; shift 2 ;;
-            --step-timeout)          flag_int "$1" "${2:-}" STEP_TIMEOUT; shift 2 ;;
-            --es-batch-size)         flag_int "$1" "${2:-}" ES_BATCH_SIZE; shift 2 ;;
-            --severity)
-                set_severity "${2:-}" "$1" || exit $EXIT_USAGE
-                shift 2
-                ;;
-            --es-only)
-                [[ -n "${2:-}" ]] || usage_error "Invalid value for --es-only: ''"
-                set_es_only "$2" "$1" || exit $EXIT_USAGE
-                shift 2
-                ;;
-            --notify-mode)
-                set_notify_mode "${2:-}" "$1" || exit $EXIT_USAGE
-                shift 2
-                ;;
-            --skip|--mastodon-dir|--exec|--notify-url|--json-summary|--config)
-                [[ -n "${2:-}" ]] || usage_error "Missing value for $1"
-                case "$1" in
-                    --skip)         add_skip "$2" ;;
-                    --mastodon-dir) MASTODON_DIR="$2" ;;
-                    --exec)         EXEC_PREFIX="$2" ;;
-                    --notify-url)   NOTIFY_URL="$2" ;;
-                    --json-summary) JSON_SUMMARY="$2" ;;
-                    --config)       : ;;  # already loaded by locate_config
-                esac
-                shift 2
+        arg="$1"
+        shift
+        case "$arg" in
+            --dry-run)  DRY_RUN=true ;;
+            --yes|-y)   ASSUME_YES=true ;;
+            --quiet|-q) QUIET=true ;;
+            --no-color) COLOR_MODE=never ;;
+            --config)
+                # Already loaded by locate_config; just consume the value.
+                (( $# > 0 )) || usage_error "Invalid value for --config: (missing)"
+                shift
                 ;;
             --log-file)
-                LOG_TO_FILE=true
-                if [[ -n "${2:-}" && "${2:-}" != -* ]]; then
-                    LOG_FILE="$2"
-                    shift 2
+                # The path is optional: a following word that is not a flag.
+                if [[ -n "${1:-}" && "$1" != -* ]]; then
+                    LOG_FILE="$1"
+                    shift
                 else
                     LOG_FILE="cleanup_$(date +%Y%m%d_%H%M%S).log"
-                    shift
                 fi
                 ;;
             --*)
-                if is_operation "${1#--}"; then
-                    add_operation "${1#--}"
-                    shift
-                else
-                    usage_error "Unknown option: $1"
+                if is_operation "${arg#--}"; then
+                    add_operation "${arg#--}"
+                    continue
                 fi
+                flag_key "${arg#--}" key
+                case "${SETTING_TYPE[$key]:-}" in
+                    bool)
+                        apply_setting "$key" true "$arg" || exit $EXIT_USAGE
+                        ;;
+                    "")
+                        flag_key "${arg#--no-}" key
+                        if [[ "$arg" != --no-* || "${SETTING_TYPE[$key]:-}" != "bool" ]]; then
+                            usage_error "Unknown option: $arg"
+                        fi
+                        apply_setting "$key" false "$arg" || exit $EXIT_USAGE
+                        ;;
+                    *)
+                        (( $# > 0 )) || usage_error "Invalid value for $arg: (missing)"
+                        apply_setting "$key" "$1" "$arg" || exit $EXIT_USAGE
+                        shift
+                        ;;
+                esac
                 ;;
             *)
-                usage_error "Unknown option: $1"
+                usage_error "Unknown option: $arg"
                 ;;
         esac
     done
@@ -843,9 +826,9 @@ resolve_commands() {
         }
     fi
 
-    if [[ -n "$EXEC_PREFIX" ]]; then
+    if [[ -n "$EXEC" ]]; then
         local -a prefix
-        read -r -a prefix <<< "$EXEC_PREFIX"
+        read -r -a prefix <<< "$EXEC"
         command_exists "${prefix[0]}" || {
             print_error "Exec prefix command not found: ${prefix[0]}"
             exit $EXIT_FAILURE
@@ -895,7 +878,7 @@ setup_wrappers() {
         if command_exists ionice; then
             WRAP+=(ionice -c 3)
         fi
-        if [[ -n "$EXEC_PREFIX" ]]; then
+        if [[ -n "$EXEC" ]]; then
             print_warning "--nice with --exec only lowers the priority of the exec client, not the container"
         fi
     fi
@@ -903,6 +886,18 @@ setup_wrappers() {
 
 rails_runner() {
     "${WRAP[@]}" "${RAILS[@]}" runner "$@" </dev/null
+}
+
+# with_dry_run VALUE COMMAND...: run COMMAND with DRY_RUN forced to VALUE,
+# for steps whose behaviour must not follow the global setting (an orphan
+# preview is always a dry run; media usage only reads, so it always runs).
+with_dry_run() {
+    local saved="$DRY_RUN" rc=0
+    DRY_RUN="$1"
+    shift
+    "$@" || rc=1
+    DRY_RUN="$saved"
+    return "$rc"
 }
 
 mark_skipped() {
@@ -917,7 +912,7 @@ run_logged() {
     shift
 
     local exit_code=0
-    if [[ "$LOG_TO_FILE" == "true" && -n "$LOG_FILE" ]]; then
+    if [[ -n "$LOG_FILE" ]]; then
         if [[ "$QUIET" == "true" ]]; then
             "$@" </dev/null >> "$LOG_FILE" 2>&1 || exit_code=$?
         else
@@ -1017,7 +1012,7 @@ check_prerequisites() {
     setup_wrappers
     print_info "tootctl: ${TOOTCTL[*]}"
 
-    if [[ -z "$EXEC_PREFIX" && "$EUID" -eq 0 ]]; then
+    if [[ -z "$EXEC" && "$EUID" -eq 0 ]]; then
         print_warning "Running as root. Mastodon commands should run as the mastodon user,"
         print_warning "otherwise new files under public/system may end up owned by root."
     fi
@@ -1186,14 +1181,7 @@ purge_domains() {
         return 0
     fi
 
-    print_info "Configuration:"
-    print_info "  Dry run:            $DRY_RUN"
-    print_info "  Include subdomains: $INCLUDE_SUBDOMAINS"
-    print_info "  Purge domain blocks: $PURGE_DOMAIN_BLOCKS"
-    print_info "  Severity:           $DOMAIN_SEVERITY"
-    print_info "  Concurrency:        $CONCURRENCY"
-    print_info "  Batch size:         $DOMAIN_BATCH"
-    print_info "  Total domains:      $total"
+    print_info "Purging $total domain(s) in batches of $DOMAIN_BATCH"
 
     local processed=0 errors=0 offset=0
     local -a shared_flags=( --concurrency "$CONCURRENCY" )
@@ -1340,11 +1328,7 @@ list_orphaned_media() {
     # supported preview; force it regardless of the global dry-run setting.
     print_header "Previewing Orphaned Media"
     orphans_supported || return 0
-    local prev_dry="$DRY_RUN" rc=0
-    DRY_RUN=true
-    tootctl_cmd native "Preview orphaned media" media remove-orphans || rc=1
-    DRY_RUN="$prev_dry"
-    return "$rc"
+    with_dry_run true tootctl_cmd native "Preview orphaned media" media remove-orphans
 }
 
 build_feeds() {
@@ -1467,11 +1451,7 @@ media_stats() {
     print_header "Media Statistics"
     # `media stats` does not exist; `media usage` is the real command. It only
     # reads, so it also runs during a dry run.
-    local prev_dry="$DRY_RUN" rc=0
-    DRY_RUN=false
-    tootctl_cmd nodry "Media usage statistics" media usage || rc=1
-    DRY_RUN="$prev_dry"
-    return "$rc"
+    with_dry_run false tootctl_cmd nodry "Media usage statistics" media usage
 }
 
 list_domain_blocks() {
@@ -1741,7 +1721,7 @@ default_lockfile() {
 # Invoked via trap.
 cleanup_run() {
     if [[ -n "${MM_LOCK_CREATED:-}" ]]; then
-        rm -f -- "$LOCKFILE"
+        rm -f -- "$LOCK_FILE"
     fi
     if [[ -n "${MM_TMPDIR:-}" ]]; then
         rm -rf -- "$MM_TMPDIR"
@@ -1766,13 +1746,13 @@ pid_alive() {
 # exists, so creation and content are published in one atomic step and no
 # other run can ever observe an empty lock.
 try_create_lock() {
-    local tmp="$LOCKFILE.$$.tmp" had_noclobber=false rc=0
+    local tmp="$LOCK_FILE.$$.tmp" had_noclobber=false rc=0
     [[ -o noclobber ]] && had_noclobber=true
     set -C
     { printf '%s\n' "$$" > "$tmp"; } 2>/dev/null || rc=2
     [[ "$had_noclobber" == "true" ]] || set +C
     (( rc == 0 )) || return $rc
-    ln -- "$tmp" "$LOCKFILE" 2>/dev/null || rc=1
+    ln -- "$tmp" "$LOCK_FILE" 2>/dev/null || rc=1
     rm -f -- "$tmp"
     return $rc
 }
@@ -1782,11 +1762,11 @@ try_create_lock() {
 # and the lock is only removed if it still names the dead PID that was read
 # before taking the guard, so a fresh lock claimed in between is never lost.
 recover_stale_lock() {
-    local stale_pid="$1" guard="$LOCKFILE.recover" current="" rc=1
+    local stale_pid="$1" guard="$LOCK_FILE.recover" current="" rc=1
     mkdir -- "$guard" 2>/dev/null || return 1
-    IFS= read -r current < "$LOCKFILE" 2>/dev/null || true
+    IFS= read -r current < "$LOCK_FILE" 2>/dev/null || true
     if [[ "$current" == "$stale_pid" ]] && ! pid_alive "$current"; then
-        rm -f -- "$LOCKFILE"
+        rm -f -- "$LOCK_FILE"
         rc=0
     fi
     rmdir -- "$guard" 2>/dev/null || true
@@ -1794,7 +1774,7 @@ recover_stale_lock() {
 }
 
 acquire_lock() {
-    [[ -n "$LOCKFILE" ]] || LOCKFILE="$(default_lockfile)"
+    [[ -n "$LOCK_FILE" ]] || LOCK_FILE="$(default_lockfile)"
 
     local holder="" attempt rc
     for attempt in 1 2; do
@@ -1805,26 +1785,26 @@ acquire_lock() {
             return 0
         fi
         if (( rc == 2 )); then
-            print_error "Cannot create lock file in $(dirname -- "$LOCKFILE"); set MM_LOCK_FILE to a writable path"
+            print_error "Cannot create lock file in $(dirname -- "$LOCK_FILE"); set MM_LOCK_FILE to a writable path"
             exit 1
         fi
 
         holder=""
-        IFS= read -r holder < "$LOCKFILE" 2>/dev/null || true
+        IFS= read -r holder < "$LOCK_FILE" 2>/dev/null || true
         if [[ "$attempt" == "1" ]] && ! pid_alive "$holder"; then
             if recover_stale_lock "$holder"; then
-                print_warning "Removed stale lock $LOCKFILE (pid ${holder:-unknown} is not running)"
+                print_warning "Removed stale lock $LOCK_FILE (pid ${holder:-unknown} is not running)"
                 continue
             fi
-            if [[ -d "$LOCKFILE.recover" ]]; then
-                print_error "Lock recovery in progress ($LOCKFILE.recover). If no other run is active, remove it."
+            if [[ -d "$LOCK_FILE.recover" ]]; then
+                print_error "Lock recovery in progress ($LOCK_FILE.recover). If no other run is active, remove it."
                 exit $EXIT_LOCKED
             fi
         fi
         break
     done
 
-    print_error "Another run is already in progress (lock: $LOCKFILE${holder:+, pid $holder})"
+    print_error "Another run is already in progress (lock: $LOCK_FILE${holder:+, pid $holder})"
     exit $EXIT_LOCKED
 }
 
@@ -1864,7 +1844,7 @@ main() {
 
     # Resolve relative output paths now, before any change into the Mastodon
     # directory.
-    if [[ "$LOG_TO_FILE" == "true" && "$LOG_FILE" != /* ]]; then
+    if [[ -n "$LOG_FILE" && "$LOG_FILE" != /* ]]; then
         LOG_FILE="$PWD/$LOG_FILE"
     fi
     if [[ -n "$JSON_SUMMARY" && "$JSON_SUMMARY" != /* ]]; then
@@ -1880,12 +1860,13 @@ main() {
         trap 'cleanup_run' EXIT
     fi
 
-    if [[ "$LOG_TO_FILE" == "true" ]]; then
+    if [[ -n "$LOG_FILE" ]]; then
         # Append rather than truncate, so a fixed --log-file path keeps its
         # history. The log can contain account handles, so create it 0600.
         ( umask 077; : >> "$LOG_FILE" ) 2>/dev/null || {
-            LOG_TO_FILE=false
-            print_error "Cannot write log file: $LOG_FILE"
+            local unwritable="$LOG_FILE"
+            LOG_FILE=""
+            print_error "Cannot write log file: $unwritable"
             exit $EXIT_USAGE
         }
         printf '=== %s v%s - %s ===\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" "$(date)" >> "$LOG_FILE"
@@ -1943,12 +1924,13 @@ main() {
     print_info "Domain severity:       $DOMAIN_SEVERITY"
     print_info "Keep interacted media: $KEEP_INTERACTED"
     print_info "Concurrency:           $CONCURRENCY"
+    print_info "Domain batch:          $DOMAIN_BATCH"
     print_info "Media retention:       $MEDIA_DAYS days"
     print_info "Profile media:         $PROFILE_MEDIA_DAYS days"
     print_info "Preview cards:         $PREVIEW_CARDS_DAYS days"
     print_info "Remote statuses:       $STATUSES_DAYS days"
     print_info "Inactive threshold:    $INACTIVE_DAYS days"
-    print_info "Log to file:           ${LOG_TO_FILE}${LOG_FILE:+ ($LOG_FILE)}"
+    print_info "Log file:              ${LOG_FILE:-none}"
     if [[ -n "$NOTIFY_URL" ]]; then
         print_info "Notify:                $NOTIFY_MODE to $(redact_url "$NOTIFY_URL")"
     fi

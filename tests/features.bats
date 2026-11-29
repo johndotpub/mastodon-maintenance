@@ -450,7 +450,8 @@ SH
 }
 
 @test "the example config documents every setting key" {
-    keys=$(sed -n '/^readonly SETTING_KEYS="/,/"$/p' "$SCRIPT" | tr -d '"' | sed 's/readonly SETTING_KEYS=//')
+    keys=$(sed -n '/^declare -A SETTING_TYPE=(/,/^)/s/^ *\[\([A-Z_]*\)\]=.*/\1/p' "$SCRIPT")
+    [ -n "$keys" ]
     for key in $keys; do
         grep -q "^#\?$key=" "$REPO_ROOT/contrib/mastodon-maintenance.conf.example" || {
             echo "undocumented key: $key"; return 1; }
@@ -464,4 +465,20 @@ SH
     chmod 600 "$TEST_TMP/mm.conf"
     run_clean --config "$TEST_TMP/mm.conf" --skip feeds --feeds
     [ "$RC" -eq 0 ]
+}
+
+@test "every setting has a matching flag" {
+    run_clean --lock-file "$TEST_TMP/other.lock" --notify-mode healthchecks --no-include-subdomains --feeds
+    [ "$RC" -eq 0 ]
+}
+
+@test "--no- only applies to boolean settings" {
+    run_clean --no-media-days --feeds
+    [ "$RC" -eq 2 ]
+    [[ "$OUT" == *"Unknown option: --no-media-days"* ]]
+}
+
+@test "--config without a value is a usage error" {
+    run_clean --feeds --config
+    [ "$RC" -eq 2 ]
 }

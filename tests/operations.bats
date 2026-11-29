@@ -204,7 +204,7 @@ run_clean() {
 
 @test "--domain-batch controls batch size" {
     run_clean --domain-batch 1 --domains --yes --dry-run
-    [[ "$OUT" == *"Batch size:         1"* ]]
+    [[ "$OUT" == *"in batches of 1"* ]]
 }
 
 @test "invalid retention is rejected" {
