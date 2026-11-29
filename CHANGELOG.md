@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-11-29
+
+Safety, features and new defaults. Read "Upgrading to 3.0" in the README
+before updating scheduled jobs.
+
+### Breaking
+
+- **`--maintenance` is now an alias of `--weekly`.** New presets group work by
+  how often it is worth doing: `--daily` (cached media, avatars, preview
+  cards), `--weekly` (daily + prune, remote statuses, orphaned media) and
+  `--monthly` (weekly + cull and search index maintenance). `accounts cull`
+  contacts every stale remote account and `search deploy` re-imports every
+  index, so neither belongs in a frequent job. `feeds build --all` left the
+  routine set: Mastodon maintains feeds itself. `--full` still runs everything.
+- **Defaults now follow Mastodon's own:** `--concurrency` 16 to 5,
+  `--statuses-days` 30 to 90. `--inactive-days` 365 to 730.
+- **`--account-cleanup` no longer deletes local accounts by default.** It
+  lists them; deletion needs `--delete-inactive-local` as well as `--yes`.
+  Candidates now exclude staff and any role holder, bots, suspended
+  accounts, accounts that posted within the threshold, and accounts with an
+  OAuth token used within the threshold. More candidates than
+  `--max-deletions` (default 25) aborts the deletion, and every deleted
+  handle is appended to `--deletion-log` (mode 0600).
+- **`--media-audit` and `--domain-audit` are read-only.** They previously
+  deleted orphans and old media, or purged domains, right after "auditing".
+- **Domain probing is opt-in** with `--probe-domains`. It now uses Mastodon's
+  `Request` class (proxy settings, timeouts, private-address blocking), runs
+  `--concurrency` probes in parallel and stops after `--probe-timeout`
+  seconds (default 300), instead of probing sequentially with raw
+  `Net::HTTP`.
+
 ### Fixed
 
 - **`--domains` purged silenced and noop domain blocks.** The export read every
@@ -62,6 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--daily`, `--weekly`, `--monthly` presets; `--delete-inactive-local`,
+  `--max-deletions`, `--deletion-log`, `--probe-domains`, `--probe-timeout`.
+- Release workflow: tagged releases attach `clean.sh` and `SHA256SUMS`, and
+  the README installs a pinned, checksum-verified release.
 - `--severity suspend|all` to choose which domain blocks `--domains` purges.
 - `MM_LOCK_FILE` to override the lock location.
 - **Several operations per run.** `--media --preview-cards` now works; a step
@@ -232,7 +267,8 @@ that source; where the two disagree, this release follows the source.
 - Initial release with comprehensive maintenance operations: domain purging,
   account cleanup, media cleanup, and feed rebuilding
 
-[Unreleased]: https://github.com/johndotpub/mastodon-maintenance/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/johndotpub/mastodon-maintenance/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/johndotpub/mastodon-maintenance/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/johndotpub/mastodon-maintenance/releases/tag/v2.0.0
 [1.0.2]: https://github.com/johndotpub/mastodon-maintenance/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/johndotpub/mastodon-maintenance/compare/v1.0.0...v1.0.1

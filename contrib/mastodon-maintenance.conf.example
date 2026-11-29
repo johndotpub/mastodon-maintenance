@@ -33,15 +33,15 @@
 #MEDIA_DAYS=90
 #PROFILE_MEDIA_DAYS=90
 #PREVIEW_CARDS_DAYS=30
-#STATUSES_DAYS=30
-#INACTIVE_DAYS=365
+#STATUSES_DAYS=90
+#INACTIVE_DAYS=730
 
 # --- Tuning -------------------------------------------------------------------
 
 # Threads per tootctl command. Each command opens up to CONCURRENCY + 1
 # database connections, so keep this well under Postgres max_connections
 # (or your PgBouncer pool size) minus what Puma and Sidekiq already use.
-#CONCURRENCY=16
+#CONCURRENCY=5
 #DOMAIN_BATCH=25
 #NICE=true
 #STEP_TIMEOUT=7200
@@ -57,7 +57,22 @@
 #PREVIEW_CARDS_LINK_ONLY=false
 #SKIP_MEDIA_REMOVE=false
 #FEEDS_SKIP_FILLED=false
-#SKIP=feeds,remote-statuses
+#SKIP=remote-statuses
+
+# --- Inactive local accounts (--account-cleanup) -----------------------------
+
+# Deletion is off unless this is true; without it accounts are only listed.
+#DELETE_INACTIVE_LOCAL=false
+# Refuse the whole deletion if more accounts than this qualify.
+#MAX_DELETIONS=25
+# Every deleted handle is appended here (mode 0600).
+#DELETION_LOG=/home/mastodon/deleted-accounts.log
+
+# --- Domain audit (--domain-audit) ----------------------------------------------
+
+# Probe suspended domains over HTTPS through Mastodon's HTTP client.
+#PROBE_DOMAINS=false
+#PROBE_TIMEOUT=300
 
 # --- Elasticsearch --------------------------------------------------------------
 

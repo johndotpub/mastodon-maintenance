@@ -1,12 +1,12 @@
 # Runs one mastodon-maintenance operation as the mastodon user.
-# The instance name is the operation, e.g. mastodon-maintenance@maintenance.
+# The instance name is the operation, e.g. mastodon-maintenance@weekly.
 #
 # Install:
 #   install -m 755 clean.sh /usr/local/bin/mastodon-maintenance
 #   install -m 644 contrib/systemd/mastodon-maintenance@.service /etc/systemd/system/
 #   install -m 644 contrib/systemd/mastodon-maintenance@.timer /etc/systemd/system/
 #   systemctl daemon-reload
-#   systemctl enable --now mastodon-maintenance@maintenance.timer
+#   systemctl enable --now mastodon-maintenance@weekly.timer
 #
 # Settings come from /etc/mastodon-maintenance.conf (see contrib/).
 

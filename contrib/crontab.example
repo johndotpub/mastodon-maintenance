@@ -8,11 +8,17 @@
 SHELL=/bin/bash
 RAILS_ENV=production
 
-# Weekly maintenance, Sunday 04:30
-30 4 * * 0  cd /home/mastodon/live && /usr/local/bin/mastodon-maintenance --maintenance --yes --quiet --nice --log-file /home/mastodon/maintenance.log
+# Daily cached media cleanup, 04:30 Monday to Saturday
+30 4 * * 1-6  cd /home/mastodon/live && /usr/local/bin/mastodon-maintenance --daily --yes --quiet --nice --log-file /home/mastodon/maintenance.log
+
+# Weekly, Sunday 04:30 (except the first Sunday, when monthly runs)
+30 4 * * 0  [ "$(date +\%d)" -gt 7 ] && cd /home/mastodon/live && /usr/local/bin/mastodon-maintenance --weekly --yes --quiet --nice --log-file /home/mastodon/maintenance.log
+
+# Monthly, first Sunday 04:30
+30 4 * * 0  [ "$(date +\%d)" -le 7 ] && cd /home/mastodon/live && /usr/local/bin/mastodon-maintenance --monthly --yes --quiet --nice --log-file /home/mastodon/maintenance.log
 
 # Weekly health report, Monday 08:00
 0 8 * * 1  cd /home/mastodon/live && /usr/local/bin/mastodon-maintenance --system-health --quiet
 
 # Docker installs: replace "cd ... &&" with the exec prefix, e.g.
-# 30 4 * * 0  /usr/local/bin/mastodon-maintenance --exec "docker compose -f /opt/mastodon/docker-compose.yml exec -T web" --maintenance --yes --quiet
+# 30 4 * * 0  /usr/local/bin/mastodon-maintenance --exec "docker compose -f /opt/mastodon/docker-compose.yml exec -T web" --weekly --yes --quiet

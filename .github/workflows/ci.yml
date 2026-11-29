@@ -111,7 +111,9 @@ jobs:
             --mastodon-dir --exec --nice --step-timeout --quiet --no-color \
             --json-summary --notify-url --notify-mode --remove-headers \
             --include-follows --preview-cards-link-only --skip-media-remove \
-            --feeds-skip-filled --es-only --es-batch-size --es-reset --lock-file
+            --feeds-skip-filled --es-only --es-batch-size --es-reset --lock-file \
+            --daily --weekly --monthly --delete-inactive-local --max-deletions \
+            --deletion-log --probe-domains --probe-timeout
           do
             if ! grep -q -- "$flag" clean.sh; then
               echo "::error::Documented flag missing from clean.sh: $flag"

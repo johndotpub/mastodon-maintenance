@@ -99,11 +99,14 @@ run_clean() {
     [[ "$OUT" == *"media remove-orphans"* ]]
 }
 
-@test "--maintenance includes accounts, media, feeds" {
+@test "--maintenance is the weekly preset" {
     run_clean --maintenance --yes
-    [[ "$OUT" == *"accounts cull"* ]]
+    [[ "$OUT" == *"accounts prune"* ]]
     [[ "$OUT" == *"media remove"* ]]
-    [[ "$OUT" == *"feeds build"* ]]
+    [[ "$OUT" == *"statuses remove"* ]]
+    [[ "$OUT" != *"accounts cull"* ]]
+    [[ "$OUT" != *"feeds build"* ]]
+    [[ "$OUT" != *"search deploy"* ]]
 }
 
 @test "--full includes domains and cache clearing" {
