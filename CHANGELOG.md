@@ -41,6 +41,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Startup probes (Rails usability, version, storage driver, Elasticsearch) run
+  in one Rails boot instead of four.
+- `accounts cull` and `accounts prune` now receive `--concurrency`.
+- Read-only steps (health checks, `media usage`) run during a dry run.
+- The domain export is produced on Rails' stdout and written by the script, so
+  it works through `--exec` where the container has its own filesystem.
+- `stdbuf` is no longer used. It only affects C stdio buffering, which Ruby
+  does not use.
+- The operation list is defined once and the help text is generated from it.
+- Settings are defined once in a typed table that drives the flags, the config
+  file and the environment, so all three always accept the same settings and
+  validate them identically.
 - Tested Mastodon version raised to 4.7.6 (latest stable). The CLI is
   unchanged from 4.7.3 apart from an `accounts modify` option this script does
   not use.
@@ -52,6 +64,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `--severity suspend|all` to choose which domain blocks `--domains` purges.
 - `MM_LOCK_FILE` to override the lock location.
+- **Several operations per run.** `--media --preview-cards` now works; a step
+  shared by several operations runs once. `--skip STEP[,STEP]` drops steps
+  from the plan, and `--list-operations` shows each operation's steps.
+- **One confirmation per run.** Destructive steps are listed and confirmed once
+  up front instead of prompting per step, and a refused run deletes nothing.
+- **Source and Docker installs.** `bin/tootctl` and `bin/rails` in the current
+  directory or `--mastodon-dir` are used before `PATH`, and `--exec PREFIX`
+  runs every Mastodon command through a wrapper such as
+  `docker compose exec -T web`.
+- **Config file and environment.** `KEY=VALUE` config from `--config`,
+  `$MM_CONFIG`, `/etc/mastodon-maintenance.conf` or
+  `~/.config/mastodon-maintenance.conf`, plus `MM_*` environment variables.
+  Parsed, never executed, and refused if group- or world-writable.
+- **Notifications.** `--notify-url` with `--notify-mode json` (POST the run
+  summary) or `healthchecks` (`/start`, success, `/fail` pings). URLs are
+  redacted in output, and a failing webhook never fails the run.
+- **Run summary.** A per-step result and duration table at the end of every
+  run, and `--json-summary PATH` for machines.
+- **Exit codes**: 0 success, 1 failure, 2 usage or configuration error,
+  3 another run holds the lock.
+- `--quiet`, `--no-color` (colour is now off automatically without a TTY, and
+  `NO_COLOR` is honoured), `--nice`, `--step-timeout`, `-y`, `-q`.
+- Pass-through modifiers: `--remove-headers`, `--include-follows`,
+  `--preview-cards-link-only`, `--skip-media-remove`, `--feeds-skip-filled`,
+  `--es-only`, `--es-batch-size`, `--es-reset`.
+- A warning when Mastodon commands would run as root.
+- Richer `--system-health`: database size, active users, retry and dead set
+  sizes, per-queue latency, Redis memory, and planner estimates instead of
+  full-table counts.
+- `contrib/`: example config, crontab, and a templated systemd service and timer.
 
 ## [2.0.0] - 2026-10-27
 

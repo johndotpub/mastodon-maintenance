@@ -1,0 +1,81 @@
+# mastodon-maintenance configuration
+#
+# Install as /etc/mastodon-maintenance.conf or
+# ~/.config/mastodon-maintenance.conf (or pass --config PATH, or set
+# MM_CONFIG). The file must be owned by root or the user running the script,
+# and must not be writable by group or others. Mode 0640 with group mastodon
+# lets the mastodon user (and the systemd unit in contrib/) read it while
+# only root can change it:
+#
+#   install -o root -g mastodon -m 640 mastodon-maintenance.conf.example /etc/mastodon-maintenance.conf
+#
+# A per-user file needs no special group:
+#
+#   install -m 600 mastodon-maintenance.conf.example ~/.config/mastodon-maintenance.conf
+#
+# Format: KEY=VALUE, one per line. The file is parsed, never executed, so
+# $(...) and backticks are taken literally. Quotes around a value are optional.
+#
+# Precedence, later wins: built-in defaults, this file, MM_<KEY> environment
+# variables, command-line flags. Every key below can also be set as an
+# environment variable, e.g. MM_MEDIA_DAYS=30.
+
+# --- Where Mastodon lives ---------------------------------------------------
+
+# Source install: the directory holding bin/tootctl and bin/rails.
+#MASTODON_DIR=/home/mastodon/live
+
+# Docker: run every Mastodon command through this prefix instead.
+#EXEC=docker compose -f /opt/mastodon/docker-compose.yml exec -T web
+
+# --- Retention (days) ---------------------------------------------------------
+
+#MEDIA_DAYS=90
+#PROFILE_MEDIA_DAYS=90
+#PREVIEW_CARDS_DAYS=30
+#STATUSES_DAYS=30
+#INACTIVE_DAYS=365
+
+# --- Tuning -------------------------------------------------------------------
+
+# Threads per tootctl command. Each command opens up to CONCURRENCY + 1
+# database connections, so keep this well under Postgres max_connections
+# (or your PgBouncer pool size) minus what Puma and Sidekiq already use.
+#CONCURRENCY=16
+#DOMAIN_BATCH=25
+#NICE=true
+#STEP_TIMEOUT=7200
+
+# --- Behaviour ------------------------------------------------------------------
+
+#DOMAIN_SEVERITY=suspend
+#INCLUDE_SUBDOMAINS=false
+#PURGE_DOMAIN_BLOCKS=false
+#KEEP_INTERACTED=true
+#REMOVE_HEADERS_ONLY=false
+#INCLUDE_FOLLOWS=false
+#PREVIEW_CARDS_LINK_ONLY=false
+#SKIP_MEDIA_REMOVE=false
+#FEEDS_SKIP_FILLED=false
+#SKIP=feeds,remote-statuses
+
+# --- Elasticsearch --------------------------------------------------------------
+
+#ES_ONLY=accounts,statuses
+#ES_BATCH_SIZE=100
+#ES_RESET=false
+
+# --- Output and notifications ---------------------------------------------------
+
+#QUIET=true
+#VERBOSE=false
+#LOG_FILE=/var/log/mastodon-maintenance/maintenance.log
+#JSON_SUMMARY=/var/lib/mastodon-maintenance/last-run.json
+#LOCK_FILE=/run/lock/mastodon-maintenance.lock
+
+# Webhook for the run result. json posts the summary when the run finishes
+# (n8n, Home Assistant, a custom endpoint). healthchecks pings URL/start,
+# then URL or URL/fail (Healthchecks.io, Uptime Kuma push monitors, and
+# anything else with the same convention).
+#NOTIFY_URL=https://n8n.example.com/webhook/mastodon-maintenance
+#NOTIFY_MODE=json

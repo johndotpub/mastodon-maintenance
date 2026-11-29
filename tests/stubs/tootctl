@@ -2,7 +2,7 @@
 # Stub `tootctl` for Bats tests.
 #
 # MM_STUB_FAIL holds newline-separated substrings; a matching invocation exits 1.
-# MM_STUB_SLEEP makes every invocation sleep first (for timing tests).
+# MM_STUB_SLEEP makes every invocation sleep first (for timeout tests).
 # Newline separation (not spaces) is required because command patterns contain
 # spaces, e.g. "accounts prune".
 echo "stub-tootctl: $*"

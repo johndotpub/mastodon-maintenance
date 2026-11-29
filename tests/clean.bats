@@ -65,27 +65,28 @@ run_clean() {
 # Argument validation
 # ---------------------------------------------------------------------------
 
-@test "unknown flag exits 1" {
+@test "unknown flag exits 2 (usage error)" {
     run_clean --not-a-real-flag
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 2 ]
     [[ "$OUT" == *"Unknown option"* ]]
 }
 
-@test "two operations are rejected" {
-    run_clean --accounts --media
-    [ "$RC" -eq 1 ]
-    [[ "$OUT" == *"Only one operation can be selected"* ]]
+@test "two operations run together" {
+    run_clean --accounts --media --yes
+    [ "$RC" -eq 0 ]
+    [[ "$OUT" == *"accounts cull"* ]]
+    [[ "$OUT" == *"media remove --days"* ]]
 }
 
 @test "non-numeric concurrency is rejected" {
     run_clean --concurrency abc --media
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 2 ]
     [[ "$OUT" == *"Invalid value for --concurrency"* ]]
 }
 
 @test "concurrency outside range is rejected" {
     run_clean --concurrency 99 --media
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 2 ]
     [[ "$OUT" == *"Concurrency must be between 1 and 32"* ]]
 }
 
@@ -460,7 +461,7 @@ run_clean() {
 
 @test "bare dry-run is rejected rather than silently succeeding" {
     run_clean --dry-run
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 2 ]
     [[ "$OUT" == *"--dry-run requires an operation"* ]]
 }
 
