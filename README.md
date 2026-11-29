@@ -360,20 +360,21 @@ exits non-zero.
 ### Run locking
 
 Operations take a lock file so two overlapping runs cannot purge or cull
-concurrently. The lock is created atomically in pure Bash (no `flock` needed)
-and holds the owner's PID. If that process is gone, because the run was
-killed with `SIGKILL`, hit the OOM killer, or the host rebooted, the next run
-reports the stale lock, replaces it, and carries on.
+concurrently. The lock is claimed atomically with its owner's PID already in
+it (no `flock` needed). If that process is gone, because the run was killed
+with `SIGKILL`, hit the OOM killer, or the host rebooted, the next run reports
+the stale lock, replaces it, and carries on. Stale-lock recovery is guarded so
+two runs recovering at the same moment cannot both proceed.
 
 The lock lives in the first usable location of:
 
 1. `LOCK_FILE` in the config, or `$MM_LOCK_FILE`
-2. `/run/lock/mastodon-maintenance.lock`
+2. `/run/mastodon-maintenance.lock` when running as root
 3. `$XDG_RUNTIME_DIR/mastodon-maintenance.lock`
-4. `.mastodon-maintenance.lock` in the current directory
+4. `.mastodon-maintenance.lock` in the current (Mastodon) directory
 
-A world-writable `/tmp` is deliberately not used: any local user could
-pre-create the lock there and block maintenance.
+World-writable directories such as `/tmp` and `/run/lock` are deliberately not
+used: any local user could pre-create the lock there and block maintenance.
 
 ### Failure reporting
 
@@ -423,7 +424,7 @@ data, and requires `--yes` when stdin is not a TTY:
 | `--full`, `--deep-cleanup` | Everything above |
 | `--account-cleanup` | Local accounts inactive beyond the threshold |
 | `--media-audit` | Orphaned files and old media |
-| `--domain-audit` | Purges suspended domains |
+| `--domain-audit` | Purges suspended domains (silenced too with `--severity all`) |
 
 Three behaviours are worth understanding before using `--domains`:
 

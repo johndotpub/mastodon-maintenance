@@ -19,14 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passed to `tootctl`. Values are now normalised to base 10 and capped at six
   digits, which also stops 64-bit wrap-around from slipping past range checks.
 - **A killed run left a lock that blocked every later run.** The lock now holds
-  the owner's PID and a lock whose process is gone is replaced. The lock moved
-  out of world-writable `/tmp` (see README), and `MM_LOCKED` in the
-  environment no longer bypasses it.
+  the owner's PID and a lock whose process is gone is replaced. The lock is claimed
+  atomically with the PID already inside, stale-lock recovery is guarded
+  against concurrent recoverers, and the liveness check also works on macOS
+  and for processes owned by other users. The lock moved out of
+  world-writable `/tmp` (see README), and `MM_LOCKED` in the environment no
+  longer bypasses it.
 - **`--log-file` missed the actual results.** `tootctl` and `rails runner`
   output now reaches the log. Logs are appended to instead of truncated and
   created with mode `0600`.
 - **A failed domain export destroyed the previous export.** Exports are now
-  written to a temporary file and renamed into place. The export path reaches
+  written to a temporary file and renamed into place, and a failed export
+  skips the purge so a stale file is never used. The export path reaches
   Ruby through the environment instead of being interpolated into the source.
 - The help text and README listed only some of the operations that require
   `--yes`; every destructive operation is now listed.

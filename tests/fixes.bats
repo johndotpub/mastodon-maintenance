@@ -109,7 +109,7 @@ run_clean() {
     bash -c 'echo $$' > "$MM_LOCK_FILE"
     run_clean --feeds
     [ "$RC" -eq 0 ]
-    [[ "$OUT" == *"Removing stale lock"* ]]
+    [[ "$OUT" == *"Removed stale lock"* ]]
     [ ! -e "$MM_LOCK_FILE" ]
 }
 
@@ -200,4 +200,55 @@ run_clean() {
 @test "messages are printed literally, not as escape sequences" {
     run grep -c 'echo -e "\${color}' "$SCRIPT"
     [ "$output" -eq 0 ]
+}
+
+@test "a failed export skips the purge instead of using a stale file" {
+    echo "stale.example" > domain_blocks.txt
+    export MM_STUB_EXPORT_FAIL=1
+    run_clean --domains --yes
+    [ "$RC" -eq 1 ]
+    [[ "$OUT" != *"stub-tootctl: domains purge"* ]]
+}
+
+@test "a failed export's diagnostic reaches the log" {
+    export MM_STUB_EXPORT_FAIL=1
+    run_clean --domains --yes --log-file "$TEST_TMP/run.log"
+    grep -q "stub export failure" "$TEST_TMP/run.log"
+}
+
+@test "a lock held by another user's live process blocks the run" {
+    # PID 1 always exists; for a non-root user kill -0 fails with EPERM.
+    echo 1 > "$MM_LOCK_FILE"
+    run_clean --feeds
+    [ "$RC" -ne 0 ]
+    [[ "$OUT" == *"Another run is already in progress"* ]]
+}
+
+@test "an in-progress stale-lock recovery is not raced" {
+    bash -c 'echo $$' > "$MM_LOCK_FILE"
+    mkdir "$MM_LOCK_FILE.recover"
+    run_clean --feeds
+    [ "$RC" -ne 0 ]
+    [[ "$OUT" == *"Lock recovery in progress"* ]]
+    [[ "$OUT" != *"stub-tootctl"* ]]
+}
+
+@test "the lock file is never empty while held" {
+    export MM_STUB_SLEEP=2
+    bash "$SCRIPT" --feeds >/dev/null 2>&1 &
+    pid=$!
+    for _ in $(seq 1 50); do [ -e "$MM_LOCK_FILE" ] && break; sleep 0.1; done
+    content="$(cat "$MM_LOCK_FILE")"
+    wait "$pid"
+    [ -n "$content" ]
+}
+
+@test "an unwritable lock directory is reported clearly" {
+    [ "$(id -u)" -eq 0 ] && skip "root can write anywhere"
+    mkdir -p "$TEST_TMP/ro"
+    chmod 500 "$TEST_TMP/ro"
+    export MM_LOCK_FILE="$TEST_TMP/ro/mm.lock"
+    run_clean --feeds
+    [ "$RC" -eq 1 ]
+    [[ "$OUT" == *"Cannot create lock file"* ]]
 }
