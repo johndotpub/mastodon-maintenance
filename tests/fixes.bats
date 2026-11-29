@@ -252,3 +252,29 @@ run_clean() {
     [ "$RC" -eq 1 ]
     [[ "$OUT" == *"Cannot create lock file"* ]]
 }
+
+@test "a directory at the lock path is refused, not treated as a lock" {
+    mkdir "$MM_LOCK_FILE"
+    run_clean --feeds
+    [ "$RC" -eq 1 ]
+    [[ "$OUT" == *"is a directory"* ]]
+    [[ "$OUT" != *"stub-tootctl"* ]]
+}
+
+@test "an abandoned recovery guard is cleared after a minute" {
+    bash -c 'echo $$' > "$MM_LOCK_FILE"
+    mkdir "$MM_LOCK_FILE.recover"
+    touch -d '5 minutes ago' "$MM_LOCK_FILE.recover"
+    run_clean --feeds
+    [ "$RC" -eq 0 ]
+    [[ "$OUT" == *"Removed stale lock"* ]]
+}
+
+@test "a failed rename of the export skips the purge" {
+    printf '#!/bin/sh\nexit 1\n' > "$TEST_TMP/bin/mv"
+    chmod +x "$TEST_TMP/bin/mv"
+    run_clean --domains --yes
+    [ "$RC" -eq 1 ]
+    [[ "$OUT" == *"Could not write"* ]]
+    [[ "$OUT" != *"stub-tootctl: domains purge"* ]]
+}

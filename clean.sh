@@ -725,7 +725,13 @@ export_domain_blocks() {
     if [[ -f "$DOMAIN_BLOCKS_FILE" ]]; then
         print_info "Replacing existing $DOMAIN_BLOCKS_FILE"
     fi
-    mv -f -- "$tmp_file" "$DOMAIN_BLOCKS_FILE"
+    # Callers test this function in an `if`, where errexit is off, so check
+    # the rename explicitly rather than reporting a stale file as fresh.
+    if ! mv -f -- "$tmp_file" "$DOMAIN_BLOCKS_FILE"; then
+        print_error "Could not write $DOMAIN_BLOCKS_FILE"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
 
     print_info "Exported $count domain(s) with severity: ${severities//,/, }"
     print_success "Exported domain blocks to $DOMAIN_BLOCKS_FILE"
@@ -1404,6 +1410,11 @@ pid_alive() {
 # exists, so creation and content are published in one atomic step and no
 # other run can ever observe an empty lock.
 try_create_lock() {
+    # ln into an existing directory would "succeed" by linking inside it, so
+    # a directory at the lock path is an error, not a lock.
+    if [[ -d "$LOCKFILE" ]]; then
+        return 3
+    fi
     local tmp="$LOCKFILE.$$.tmp" had_noclobber=false rc=0
     [[ -o noclobber ]] && had_noclobber=true
     set -C
@@ -1412,6 +1423,12 @@ try_create_lock() {
     (( rc == 0 )) || return $rc
     ln -- "$tmp" "$LOCKFILE" 2>/dev/null || rc=1
     rm -f -- "$tmp"
+    # Verify the exact path now holds this run's PID.
+    if (( rc == 0 )); then
+        local owner=""
+        IFS= read -r owner < "$LOCKFILE" 2>/dev/null || true
+        [[ -f "$LOCKFILE" && "$owner" == "$$" ]] || rc=1
+    fi
     return $rc
 }
 
@@ -1421,6 +1438,11 @@ try_create_lock() {
 # before taking the guard, so a fresh lock claimed in between is never lost.
 recover_stale_lock() {
     local stale_pid="$1" guard="$LOCKFILE.recover" current="" rc=1
+    # Recovery takes milliseconds, so a guard older than a minute was left by
+    # a run killed mid-recovery; clear it rather than refusing forever.
+    if [[ -d "$guard" ]] && [[ -n "$(find "$guard" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
+        rmdir -- "$guard" 2>/dev/null || true
+    fi
     mkdir -- "$guard" 2>/dev/null || return 1
     IFS= read -r current < "$LOCKFILE" 2>/dev/null || true
     if [[ "$current" == "$stale_pid" ]] && ! pid_alive "$current"; then
@@ -1441,6 +1463,10 @@ acquire_lock() {
             trap 'cleanup_run' EXIT
             return 0
         fi
+        if (( rc == 3 )); then
+            print_error "Lock path $LOCKFILE is a directory; remove it or set MM_LOCK_FILE"
+            exit 1
+        fi
         if (( rc == 2 )); then
             print_error "Cannot create lock file in $(dirname -- "$LOCKFILE"); set MM_LOCK_FILE to a writable path"
             exit 1
@@ -1454,7 +1480,7 @@ acquire_lock() {
                 continue
             fi
             if [[ -d "$LOCKFILE.recover" ]]; then
-                print_error "Lock recovery in progress ($LOCKFILE.recover). If no other run is active, remove it."
+                print_error "Lock recovery in progress ($LOCKFILE.recover); it is cleared automatically after a minute."
                 exit 1
             fi
         fi
