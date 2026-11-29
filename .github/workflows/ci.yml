@@ -14,7 +14,7 @@ jobs:
     name: ShellCheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Check Bash version
         run: bash --version | head -1
@@ -22,18 +22,18 @@ jobs:
       - name: Syntax check
         run: bash -n clean.sh
 
+      # ShellCheck ships on the GitHub-hosted Ubuntu image, so no third-party
+      # action (and no unpinned @master reference) is needed.
       - name: ShellCheck
-        uses: ludeeus/action-shellcheck@master
-        with:
-          scandir: './clean.sh'
-          additional_files: 'tests/stubs/rails tests/stubs/tootctl'
-          severity: warning
+        run: |
+          shellcheck --version
+          shellcheck clean.sh tests/stubs/rails tests/stubs/tootctl
 
   test:
     name: Bats
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install Bats
         run: |
@@ -51,11 +51,31 @@ jobs:
       - name: Run test suite
         run: bats --print-output-on-failure tests/
 
+  bash44:
+    name: Bats (Bash 4.4)
+    runs-on: ubuntu-latest
+    # The README states Bash 4.4 as the minimum, so prove it.
+    container: bash:4.4
+    steps:
+      - name: Install test dependencies
+        run: apk add --no-cache git coreutils util-linux sed grep
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install Bats
+        run: git clone --depth 1 --branch v1.11.1 https://github.com/bats-core/bats-core.git /opt/bats
+
+      - name: Run test suite
+        run: |
+          bash --version | head -1
+          chmod +x clean.sh tests/stubs/*
+          /opt/bats/bin/bats --print-output-on-failure tests/
+
   docs:
     name: Documentation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Verify README code fences are balanced
         run: |
@@ -83,7 +103,7 @@ jobs:
         run: |
           fail=0
           for flag in \
-            --dry-run --yes --include-subdomains --purge-domain-blocks \
+            --dry-run --yes --include-subdomains --purge-domain-blocks --severity \
             --no-keep-interacted --concurrency --media-days \
             --profile-media-days --preview-cards-days --statuses-days \
             --inactive-days --domain-batch --verbose --log-file \

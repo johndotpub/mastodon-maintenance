@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`--domains` purged silenced and noop domain blocks.** The export read every
+  `DomainBlock` row regardless of severity, so a domain that was only limited,
+  or only had its media rejected, had every account and status deleted. Only
+  `suspend` blocks are purged now; `--severity all` adds silenced domains, and
+  `noop` blocks are never purged.
+- **Numeric flags with a leading zero bypassed validation.** Bash read `0999`
+  as octal, the range check errored and evaluated false, and the raw value was
+  passed to `tootctl`. Values are now normalised to base 10 and capped at six
+  digits, which also stops 64-bit wrap-around from slipping past range checks.
+- **A killed run left a lock that blocked every later run.** The lock now holds
+  the owner's PID and a lock whose process is gone is replaced. The lock moved
+  out of world-writable `/tmp` (see README), and `MM_LOCKED` in the
+  environment no longer bypasses it.
+- **`--log-file` missed the actual results.** `tootctl` and `rails runner`
+  output now reaches the log. Logs are appended to instead of truncated and
+  created with mode `0600`.
+- **A failed domain export destroyed the previous export.** Exports are now
+  written to a temporary file and renamed into place. The export path reaches
+  Ruby through the environment instead of being interpolated into the source.
+- The help text and README listed only some of the operations that require
+  `--yes`; every destructive operation is now listed.
+- Messages are printed with `printf` rather than `echo -e`, so backslashes in
+  output are never interpreted as escapes.
+- The README still described `flock`-based locking, removed in an earlier fix.
+- The README gave the wrong reason for the Bash 4.4 minimum.
+
+### Changed
+
+- Tested Mastodon version raised to 4.7.6 (latest stable). The CLI is
+  unchanged from 4.7.3 apart from an `accounts modify` option this script does
+  not use.
+- CI: `actions/checkout` pinned to a commit SHA; the unpinned
+  `ludeeus/action-shellcheck@master` replaced with the runner's own
+  `shellcheck`; added a Bash 4.4 test job.
+
+### Added
+
+- `--severity suspend|all` to choose which domain blocks `--domains` purges.
+- `MM_LOCK_FILE` to override the lock location.
+
 ## [2.0.0] - 2026-10-27
 
 Correctness release. Every `tootctl` invocation was re-verified against the
@@ -147,3 +189,5 @@ that source; where the two disagree, this release follows the source.
 [Unreleased]: https://github.com/johndotpub/mastodon-maintenance/compare/v2.0.0...HEAD
 [2.0.0]: https://github.com/johndotpub/mastodon-maintenance/releases/tag/v2.0.0
 [1.0.2]: https://github.com/johndotpub/mastodon-maintenance/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/johndotpub/mastodon-maintenance/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/johndotpub/mastodon-maintenance/commits/v1.0.0

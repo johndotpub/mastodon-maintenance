@@ -5,7 +5,7 @@ A comprehensive maintenance and cleanup script for Mastodon instances. It wraps
 destructive operations.
 
 Everything here has been verified against the Mastodon CLI source at **v4.7.3**
-(`lib/mastodon/cli/*.rb`). Note that the published `tootctl` documentation lags
+through **v4.7.6** (`lib/mastodon/cli/*.rb`). Note that the published `tootctl` documentation lags
 the source in several places — see [Version Support](#-version-support).
 
 ## 📋 Table of Contents
@@ -31,18 +31,18 @@ the source in several places — see [Version Support](#-version-support).
 - ✅ Honest exit codes — a failed step makes the run fail
 - ✅ `--dry-run` with real previews where Mastodon supports them
 - ✅ Explicit confirmation gate for destructive operations
-- ✅ Run locking so overlapping cron jobs cannot collide
+- ✅ Run locking with stale-lock recovery, so overlapping cron jobs cannot collide
 - ✅ Per-command error attribution for domain purges
 - ✅ Storage-driver detection before orphan media removal
 - ✅ Version and `RAILS_ENV` checks at startup
 
 ## 📋 Prerequisites
 
-- **Mastodon**: v4.7.3 or newer (tested against 4.7.3)
+- **Mastodon**: v4.7.3 or newer (tested against 4.7.6)
 - **Bash**: 4.4 or newer
-  (4.4 is required for `${#array[@]}` on an empty array under `set -u`)
+  (older releases treat `"${array[@]}"` on an empty array as unbound under `set -u`)
 - **Required commands**: `rails`, `tootctl`
-- **Optional**: `stdbuf` (unbuffered output), `flock` (run locking)
+- **Optional**: `stdbuf` (unbuffered output)
 - **Permissions**: run from your Mastodon installation directory
 - **Environment**: `RAILS_ENV` is set to `production` automatically if unset
 
@@ -187,6 +187,7 @@ A dry run never writes or deletes files of its own.
 | `--statuses-days N` | 30 | Upstream default is 90 |
 | `--inactive-days N` | 365 | Inactive account threshold |
 | `--domain-batch N` | 25 | Domains per `tootctl` call |
+| `--severity LEVEL` | suspend | Blocks to purge: `suspend` or `all` (suspend + silence) |
 
 Media cleanup passes `--keep-interacted` by default, so media attached to
 statuses that locals favourited, bookmarked, quoted, replied to, or boosted is
@@ -207,24 +208,43 @@ the script refuses and exits non-zero rather than proceeding.
 
 ### Run locking
 
-Operations use `flock` so two overlapping runs cannot purge or cull
-concurrently. If `flock` is unavailable the script warns and continues.
+Operations take a lock file so two overlapping runs cannot purge or cull
+concurrently. The lock is created atomically in pure Bash (no `flock` needed)
+and holds the owner's PID. If that process is gone, because the run was
+killed with `SIGKILL`, hit the OOM killer, or the host rebooted, the next run
+reports the stale lock, replaces it, and carries on.
+
+The lock lives in the first usable location of:
+
+1. `$MM_LOCK_FILE`, if set
+2. `/run/lock/mastodon-maintenance.lock`
+3. `$XDG_RUNTIME_DIR/mastodon-maintenance.lock`
+4. `.mastodon-maintenance.lock` in the current directory
+
+A world-writable `/tmp` is deliberately not used: any local user could
+pre-create the lock there and block maintenance.
 
 ### Failure reporting
 
 Every step reports its own result. A failed step makes the whole operation exit
 non-zero, so cron and monitoring see the failure instead of a green light.
 
-### Idempotent previews
+### Safe exports
 
-`export_domain_blocks` only removes the previous export once it is committed to
-writing a new one, so a dry run leaves existing files untouched.
+The domain export is written to a temporary file and renamed into place, so a
+failed export never destroys the previous one. A dry run exports into a private
+temporary directory and leaves existing files untouched. Exports are created
+with mode `0600`.
 
 ## 📊 Logging and Output
 
 - Colour-coded output: blue for info, green for success, yellow for warnings, red for errors
 - All messages carry a timestamp
 - `--log-file` writes to `cleanup_<timestamp>.log`, or to the path you supply
+- The log captures `tootctl` and `rails runner` output as well as the script's
+  own messages, without colour codes
+- An existing log file is appended to, never truncated; new log files are
+  created with mode `0600` because they can contain account handles
 - `--verbose` shows the exact command and working directory
 
 Note that `stdbuf` is used for unbuffered output when available. It is not
@@ -232,11 +252,19 @@ required, and is absent on macOS by default.
 
 ## 🚨 Destructive Operations
 
-These permanently delete data and require `--yes` when stdin is not a TTY:
+Every operation except `--feeds` and `--system-health` deletes or rebuilds
+data, and requires `--yes` when stdin is not a TTY:
 
 | Operation | What is destroyed |
 |---|---|
-| `--domains` | Accounts, statuses, and media for every blocked domain |
+| `--domains` | Accounts, statuses, and media for every suspended domain |
+| `--accounts` | Remote accounts that no longer exist or never interacted locally |
+| `--media` | Cached remote media older than the retention period |
+| `--profile-media` | Cached remote avatars and headers |
+| `--preview-cards` | Cached preview card images |
+| `--all-media` | All of the media rows above, plus orphaned files |
+| `--maintenance` | Everything in its group (see Combined Operations) |
+| `--media-audit` | Orphaned files and old media |
 | `--full` | Everything above, plus statuses, media, and cache |
 | `--deep-cleanup` | Same as `--full` |
 | `--domain-audit` | Purges all blocked domains |
@@ -246,8 +274,12 @@ These permanently delete data and require `--yes` when stdin is not a TTY:
 | `--clear-cache` | Redis cache contents |
 | `--elasticsearch` | Search indices may be rebuilt |
 
-Two behaviours are worth understanding before using `--domains`:
+Three behaviours are worth understanding before using `--domains`:
 
+- **Only `suspend` blocks are purged by default.** A purge deletes every
+  account and status from a domain, which only matches the intent of a
+  suspension. `--severity all` also purges silenced (limited) domains.
+  `noop` blocks, which only reject media or reports, are never purged.
 - **`--include-subdomains` is opt-in and off by default.** Enabling it purges
   every subdomain of every blocked domain as well.
 - **`--purge-domain-blocks` is opt-in and off by default.** By default the
@@ -274,7 +306,7 @@ available".
 
 - **Minimum**: Mastodon 4.7.3. The script checks this at startup and refuses to
   run on older releases, because several flags it uses do not exist there.
-- **Tested**: 4.7.3
+- **Tested**: 4.7.3 through 4.7.6
 
 The published `tootctl` documentation at <https://docs.joinmastodon.org/admin/tootctl/>
 does not yet describe every command and flag present in the source at this

@@ -15,6 +15,9 @@ setup() {
     mkdir -p "$TEST_TMP/bin"
     cp "$STUBS/rails" "$STUBS/tootctl" "$TEST_TMP/bin/"
     chmod +x "$TEST_TMP/bin/rails" "$TEST_TMP/bin/tootctl"
+    # Keep each test's lock private so tests never share /run/lock.
+    export MM_LOCK_FILE="$TEST_TMP/mm.lock"
+
     cd "$TEST_TMP" || return 1
 }
 
