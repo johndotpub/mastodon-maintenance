@@ -482,3 +482,42 @@ SH
     run_clean --feeds --config
     [ "$RC" -eq 2 ]
 }
+
+# --- Review follow-ups -------------------------------------------------------
+
+@test "credentials and query tokens are redacted from webhook URLs" {
+    make_fake_curl
+    run_clean --feeds --verbose --notify-url "https://user:s3cret@hooks.example/p?token=abc#frag"
+    [[ "$OUT" == *"https://hooks.example/..."* ]]
+    [[ "$OUT" != *"s3cret"* ]]
+    [[ "$OUT" != *"token=abc"* ]]
+}
+
+@test "a prerequisite failure still notifies and writes the summary" {
+    make_fake_curl
+    export MM_STUB_RAILS_FAIL=1
+    run_clean --feeds --notify-url "https://hc.example/ping/uuid" --notify-mode healthchecks \
+        --json-summary "$TEST_TMP/summary.json"
+    [ "$RC" -eq 1 ]
+    [ "$(sed -n 1p "$TEST_TMP/curl.urls")" = "https://hc.example/ping/uuid/start" ]
+    [ "$(tail -n 1 "$TEST_TMP/curl.urls")" = "https://hc.example/ping/uuid/fail" ]
+    grep -q '"success":false' "$TEST_TMP/summary.json"
+}
+
+@test "a failed rename of the export fails the domains step" {
+    # Simulate a full or read-only filesystem at rename time.
+    printf '#!/bin/sh\nexit 1\n' > "$TEST_TMP/bin/mv"
+    chmod +x "$TEST_TMP/bin/mv"
+    run_clean --domains --yes
+    [ "$RC" -eq 1 ]
+    [[ "$OUT" == *"Could not write"* ]]
+    [[ "$OUT" != *"stub-tootctl: domains purge"* ]]
+}
+
+@test "MM_LOCK_FILE overrides the lock location" {
+    export MM_LOCK_FILE="$TEST_TMP/custom.lock"
+    echo $$ > "$MM_LOCK_FILE"
+    run_clean --feeds
+    [ "$RC" -eq 3 ]
+    [[ "$OUT" == *"lock: $TEST_TMP/custom.lock"* ]]
+}

@@ -257,11 +257,14 @@ in_list() {
     return 1
 }
 
-# Show only scheme and host: webhook URLs often embed a secret token.
+# Show only scheme and host: webhook URLs often carry a secret in the path,
+# the query string or user:password@ credentials.
 redact_url() {
-    local url="$1" rest
-    rest="${url#*://}"
-    printf '%s://%s/...' "${url%%://*}" "${rest%%/*}"
+    local url="$1" authority
+    authority="${url#*://}"
+    authority="${authority%%[/?#]*}"
+    authority="${authority##*@}"
+    printf '%s://%s/...' "${url%%://*}" "$authority"
 }
 
 json_escape() {
@@ -822,7 +825,7 @@ resolve_commands() {
     if [[ -n "$MASTODON_DIR" ]]; then
         cd -- "$MASTODON_DIR" 2>/dev/null || {
             print_error "Cannot enter Mastodon directory: $MASTODON_DIR"
-            exit $EXIT_FAILURE
+            finish $EXIT_FAILURE
         }
     fi
 
@@ -831,7 +834,7 @@ resolve_commands() {
         read -r -a prefix <<< "$EXEC"
         command_exists "${prefix[0]}" || {
             print_error "Exec prefix command not found: ${prefix[0]}"
-            exit $EXIT_FAILURE
+            finish $EXIT_FAILURE
         }
         TOOTCTL=("${prefix[@]}" bin/tootctl)
         RAILS=("${prefix[@]}" bin/rails)
@@ -846,7 +849,7 @@ resolve_commands() {
 
     if [[ -n "$MASTODON_DIR" ]]; then
         print_error "No executable bin/tootctl and bin/rails in $MASTODON_DIR"
-        exit $EXIT_FAILURE
+        finish $EXIT_FAILURE
     fi
 
     local missing=() cmd
@@ -857,7 +860,7 @@ resolve_commands() {
         print_error "Missing required commands: ${missing[*]}"
         print_error "Run from your Mastodon directory, or pass --mastodon-dir DIR."
         print_error "For Docker, pass --exec \"docker compose exec -T web\"."
-        exit $EXIT_FAILURE
+        finish $EXIT_FAILURE
     fi
     TOOTCTL=(tootctl)
     RAILS=(rails)
@@ -990,7 +993,7 @@ probe_environment() {
         print_error "Ensure you are in the Mastodon installation directory and"
         print_error "that the database is reachable with RAILS_ENV=${RAILS_ENV:-production}."
         emit "$output"
-        exit $EXIT_FAILURE
+        finish $EXIT_FAILURE
     fi
 
     while IFS= read -r line; do
@@ -1038,7 +1041,7 @@ check_prerequisites() {
         if ! version_ge "$DETECTED_VERSION" "$MIN_MASTODON_VERSION"; then
             print_error "Mastodon $DETECTED_VERSION is older than the supported minimum $MIN_MASTODON_VERSION"
             print_error "This script uses flags that do not exist on older releases."
-            exit $EXIT_FAILURE
+            finish $EXIT_FAILURE
         fi
         if [[ "${DETECTED_VERSION%%[-+]*}" != "$TESTED_MASTODON_VERSION" ]] \
             && version_ge "$DETECTED_VERSION" "$TESTED_MASTODON_VERSION"; then
@@ -1144,7 +1147,12 @@ export_domain_blocks() {
     if [[ -f "$DOMAIN_BLOCKS_FILE" ]]; then
         print_info "Replacing existing $DOMAIN_BLOCKS_FILE"
     fi
-    mv -f -- "$tmp_file" "$DOMAIN_BLOCKS_FILE"
+    # Steps run in an `||` context where errexit is off, so check explicitly.
+    if ! mv -f -- "$tmp_file" "$DOMAIN_BLOCKS_FILE"; then
+        print_error "Could not write $DOMAIN_BLOCKS_FILE"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
 
     print_info "Exported $count domain(s) with severity: $label"
     print_success "Exported domain blocks to $DOMAIN_BLOCKS_FILE"
@@ -1909,6 +1917,9 @@ main() {
         DOMAIN_BLOCKS_FILE="$MM_TMPDIR/domain_blocks.txt"
     fi
 
+    # Start the notification lifecycle before the prerequisites, so a missing
+    # command or an unusable Rails environment still reaches monitoring.
+    notify start
     check_prerequisites
 
     print_header "Configuration Summary"
@@ -1934,8 +1945,6 @@ main() {
     if [[ -n "$NOTIFY_URL" ]]; then
         print_info "Notify:                $NOTIFY_MODE to $(redact_url "$NOTIFY_URL")"
     fi
-
-    notify start
 
     confirm_plan || finish $EXIT_FAILURE
 
