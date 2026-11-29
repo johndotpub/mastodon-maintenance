@@ -188,3 +188,19 @@ run_clean() {
         grep -qF "$guard" "$SCRIPT" || { echo "missing guard: $guard"; return 1; }
     done
 }
+
+@test "an existing deletion log is tightened to 0600" {
+    echo "earlier" > deleted-accounts.log
+    chmod 644 deleted-accounts.log
+    run_clean --account-cleanup --delete-inactive-local --yes
+    [ "$RC" -eq 0 ]
+    [ "$(stat -c '%a' deleted-accounts.log)" = "600" ]
+    grep -q earlier deleted-accounts.log
+}
+
+@test "the recent-token check is one subquery, not a query per user" {
+    run grep -c "where.not(id: recent_api)" "$SCRIPT"
+    [ "$output" -eq 1 ]
+    run grep -c "where.not(resource_owner_id: nil)" "$SCRIPT"
+    [ "$output" -eq 1 ]
+}

@@ -1466,16 +1466,22 @@ runner_step() {
 inactive_candidates_ruby() {
     cat <<RUBY
         cutoff = ${INACTIVE_DAYS}.days.ago
+        # Users with a recently used token are excluded in SQL (one subquery,
+        # not one query per user). NULL owners (client-credential tokens) are
+        # filtered out, since NOT IN against a NULL would match nobody.
+        recent_api = Doorkeeper::AccessToken.where(revoked_at: nil)
+                                            .where('last_used_at > ?', cutoff)
+                                            .where.not(resource_owner_id: nil)
+                                            .select(:resource_owner_id)
         scope  = User.where('COALESCE(current_sign_in_at, created_at) < ?', cutoff)
                      .where(disabled: false, role_id: nil)
+                     .where.not(id: recent_api)
                      .includes(account: :account_stat)
+        # Remaining checks read preloaded attributes, so they add no queries.
         candidates = scope.find_each.select do |u|
           a = u.account
           next false if a.nil? || a.bot? || a.suspended?
-          next false if (a.account_stat&.last_status_at || Time.at(0)) > cutoff
-          next false if Doorkeeper::AccessToken.where(resource_owner_id: u.id, revoked_at: nil)
-                                               .where('last_used_at > ?', cutoff).exists?
-          true
+          (a.account_stat&.last_status_at || Time.at(0)) <= cutoff
         end
 RUBY
 }
@@ -1532,10 +1538,14 @@ $(inactive_candidates_ruby)
     emit "$output"
 
     # Record every deleted handle: DeleteAccountService cannot be undone, so
-    # this file is the only trail of what was removed.
+    # this file is the only trail of what was removed. umask only covers a new
+    # file, so an existing log is tightened to 0600 too.
+    if [[ "$output" == *$'\n'"DELETED "* || "$output" == "DELETED "* ]]; then
+        ( umask 077; : >> "$DELETION_LOG" ) && chmod 600 -- "$DELETION_LOG"
+    fi
     while IFS= read -r line; do
         if [[ "$line" == "DELETED "* ]]; then
-            ( umask 077; printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${line#DELETED }" >> "$DELETION_LOG" )
+            printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${line#DELETED }" >> "$DELETION_LOG"
             count=$((count + 1))
         fi
     done <<< "$output"
