@@ -1,0 +1,18 @@
+# Example crontab for the mastodon user (crontab -u mastodon -e).
+# Settings live in ~/.config/mastodon-maintenance.conf or
+# /etc/mastodon-maintenance.conf; see contrib/mastodon-maintenance.conf.example.
+#
+# The script locks itself, so overlapping runs exit with code 3 instead of
+# colliding. --quiet keeps cron mail to warnings and errors only.
+
+SHELL=/bin/bash
+RAILS_ENV=production
+
+# Weekly maintenance, Sunday 04:30
+30 4 * * 0  cd /home/mastodon/live && /usr/local/bin/mastodon-maintenance --maintenance --yes --quiet --nice --log-file /home/mastodon/maintenance.log
+
+# Weekly health report, Monday 08:00
+0 8 * * 1  cd /home/mastodon/live && /usr/local/bin/mastodon-maintenance --system-health --quiet
+
+# Docker installs: replace "cd ... &&" with the exec prefix, e.g.
+# 30 4 * * 0  /usr/local/bin/mastodon-maintenance --exec "docker compose -f /opt/mastodon/docker-compose.yml exec -T web" --maintenance --yes --quiet

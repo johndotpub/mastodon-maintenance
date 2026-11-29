@@ -158,7 +158,13 @@ run_clean() {
 
 @test "no operation calls a phantom subcommand" {
     run_clean --account-cleanup --media-audit --domain-audit --yes
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 0 ]
+    [[ "$OUT" != *"accounts list"* ]]
+    [[ "$OUT" != *"accounts delete"* ]]
+    [[ "$OUT" != *"media stats"* ]]
+    [[ "$OUT" != *"list-orphans"* ]]
+    [[ "$OUT" != *"domains list"* ]]
+    [[ "$OUT" != *"domains check"* ]]
 }
 
 @test "phantom subcommands absent from all enhanced runs" {
@@ -203,13 +209,13 @@ run_clean() {
 
 @test "invalid retention is rejected" {
     run_clean --media-days 0 --media
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 2 ]
     [[ "$OUT" == *"must be between"* ]]
 }
 
 @test "invalid domain-batch is rejected" {
     run_clean --domain-batch 9999 --domains --yes
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 2 ]
 }
 
 # ===========================================================================

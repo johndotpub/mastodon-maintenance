@@ -46,7 +46,7 @@ run_clean() {
 
 @test "--severity rejects noop and unknown values" {
     run_clean --domains --yes --severity noop
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 2 ]
     [[ "$OUT" == *"Invalid value for --severity"* ]]
 }
 
@@ -85,20 +85,20 @@ run_clean() {
 
 @test "leading zeros cannot bypass the range check" {
     run_clean --concurrency 0999 --feeds
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 2 ]
     [[ "$OUT" == *"Concurrency must be between"* ]]
     [[ "$OUT" != *"stub-tootctl"* ]]
 }
 
 @test "values large enough to wrap 64-bit arithmetic are rejected" {
     run_clean --media-days 18446744073709551617 --media --dry-run
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 2 ]
     [[ "$OUT" == *"Invalid value for --media-days"* ]]
 }
 
 @test "a missing numeric value is rejected" {
     run_clean --media --media-days
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 2 ]
     [[ "$OUT" == *"Invalid value for --media-days"* ]]
 }
 
@@ -116,7 +116,7 @@ run_clean() {
 @test "a lock held by a live process blocks the run" {
     echo $$ > "$MM_LOCK_FILE"
     run_clean --feeds
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 3 ]
     [[ "$OUT" == *"Another run is already in progress"* ]]
     [ -e "$MM_LOCK_FILE" ]
 }
@@ -131,7 +131,7 @@ run_clean() {
     echo $$ > "$MM_LOCK_FILE"
     export MM_LOCKED=1
     run_clean --feeds
-    [ "$RC" -eq 1 ]
+    [ "$RC" -eq 3 ]
 }
 
 @test "the lock is released after a run" {

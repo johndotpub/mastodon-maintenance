@@ -41,7 +41,7 @@ jobs:
           sudo apt-get install -y bats
           bats --version
 
-      - name: Install flock and stdbuf
+      - name: Install test dependencies
         run: |
           sudo apt-get install -y util-linux coreutils
 
@@ -107,10 +107,18 @@ jobs:
             --no-keep-interacted --concurrency --media-days \
             --profile-media-days --preview-cards-days --statuses-days \
             --inactive-days --domain-batch --verbose --log-file \
-            --help --version --list-operations
+            --help --version --list-operations --skip --config \
+            --mastodon-dir --exec --nice --step-timeout --quiet --no-color \
+            --json-summary --notify-url --notify-mode --remove-headers \
+            --include-follows --preview-cards-link-only --skip-media-remove \
+            --feeds-skip-filled --es-only --es-batch-size --es-reset
           do
             if ! grep -q -- "$flag" clean.sh; then
               echo "::error::Documented flag missing from clean.sh: $flag"
+              fail=1
+            fi
+            if ! grep -q -- "$flag" README.md; then
+              echo "::error::Flag missing from README.md: $flag"
               fail=1
             fi
           done

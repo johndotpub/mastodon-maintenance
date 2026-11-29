@@ -1,34 +1,38 @@
 #!/usr/bin/env bash
-# Stub `rails` for Bats tests. Honours the domain export path and severities
-# clean.sh passes through the environment rather than hardcoding them.
+# Stub `rails` for Bats tests. clean.sh tags every Ruby snippet with a
+# "# mm:<name>" marker, which this stub dispatches on.
 code="${2:-}"
 case "$code" in
-  *"Mastodon::Version.to_s"*) echo "${MM_STUB_VERSION:-4.7.3}"; exit 0 ;;
-  *"puts 'ok'"*)              echo "ok"; exit 0 ;;
-  *"Paperclip"*)              echo "${MM_STUB_STORAGE:-filesystem}"; exit 0 ;;
-  *"ES_ENABLED"*)             echo "${MM_STUB_ES:-false}"; exit 0 ;;
-  *"DomainBlock.where(severity: severities)"*)
-      # clean.sh passes the export path and severities via the environment.
-      [[ -n "${MM_STUB_EXPORT_FAIL:-}" ]] && { echo "PG::ConnectionBad: stub export failure"; exit 1; }
-      path="${MM_EXPORT_PATH:?MM_EXPORT_PATH not set}"
-      : > "$path"
-      n=0
-      if [[ ",${MM_EXPORT_SEVERITIES:-}," == *",suspend,"* ]]; then
-          printf 'bad.example\ngood.example\n' >> "$path"; n=$((n + 2))
-      fi
-      if [[ ",${MM_EXPORT_SEVERITIES:-}," == *",silence,"* ]]; then
-          printf 'limited.example\n' >> "$path"; n=$((n + 1))
-      fi
-      echo "$n"
+  *"mm:probe"*)
+      [[ -n "${MM_STUB_RAILS_FAIL:-}" ]] && { echo "ActiveRecord::ConnectionNotEstablished"; exit 1; }
+      echo "version=${MM_STUB_VERSION:-4.7.3}"
+      echo "storage=${MM_STUB_STORAGE:-filesystem}"
+      echo "es=${MM_STUB_ES:-false}"
+      echo "probe=ok"
       exit 0 ;;
-  *"DomainBlock.order(:severity"*)
+  *"mm:export-domain-blocks"*)
+      [[ -n "${MM_STUB_EXPORT_FAIL:-}" ]] && { echo "PG::ConnectionBad: stub export failure" >&2; exit 1; }
+      [[ "$code" == *"'suspend'"* ]] && printf 'bad.example\ngood.example\n'
+      [[ "$code" == *"'silence'"* ]] && printf 'limited.example\n'
+      exit 0 ;;
+  *"mm:domain-list"*)
       echo "DOMAIN                                   SEVERITY"
       echo "bad.example                              suspend"
       echo "Total: 1"; exit 0 ;;
-  *"current_sign_in_at"*)
-      echo "alice                         2020-01-01 00:00:00 UTC"
+  *"mm:domain-health"*)
+      echo "bad.example                              unreachable (SocketError)"
+      echo "Reachable: 0, unreachable: 1"; exit 0 ;;
+  *"mm:inactive-list"*)
+      echo "alice                          2020-01-01 00:00:00 UTC"
       echo "Total inactive: 1"; exit 0 ;;
-  *"Sidekiq"*)     echo "Queue Status:"; echo "Sidekiq processes: 2"; exit 0 ;;
-  *"Rails.cache"*) echo "Cache Status:"; echo "Redis connected: true"; echo "Cache keys:      42"; exit 0 ;;
+  *"mm:inactive-delete"*)
+      if [[ "$code" == *"dry    = (true)"* ]]; then
+          echo "[DRY RUN] would delete alice"; echo "Would delete 1 inactive account(s)"
+      else
+          echo "Deleting alice"; echo "Deleted 1 inactive account(s)"
+      fi
+      exit 0 ;;
+  *"mm:queue-status"*) echo "Queue Status:"; echo "Sidekiq processes: 2"; exit 0 ;;
+  *"mm:cache-status"*) echo "Cache Status:"; echo "Redis connected: true"; echo "Keys in cache DB: 42"; exit 0 ;;
   *) exit 0 ;;
 esac
