@@ -204,3 +204,18 @@ run_clean() {
     run grep -c "where.not(resource_owner_id: nil)" "$SCRIPT"
     [ "$output" -eq 1 ]
 }
+
+@test "revoked tokens with recent use still protect the account" {
+    run grep -c "AccessToken.where(revoked_at: nil)" "$SCRIPT"
+    [ "$output" -eq 0 ]
+}
+
+@test "a deletion log that cannot be written fails the step" {
+    [ "$(id -u)" -eq 0 ] && skip "root can write anywhere"
+    mkdir -p "$TEST_TMP/ro"
+    chmod 500 "$TEST_TMP/ro"
+    run_clean --account-cleanup --delete-inactive-local --yes --deletion-log "$TEST_TMP/ro/audit.log"
+    [ "$RC" -eq 1 ]
+    [[ "$OUT" == *"Could not record deleted handles"* ]]
+    [[ "$OUT" == *"DELETED alice"* ]]
+}

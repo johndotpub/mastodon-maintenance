@@ -1466,11 +1466,11 @@ runner_step() {
 inactive_candidates_ruby() {
     cat <<RUBY
         cutoff = ${INACTIVE_DAYS}.days.ago
-        # Users with a recently used token are excluded in SQL (one subquery,
-        # not one query per user). NULL owners (client-credential tokens) are
+        # Users with a token used within the threshold are excluded in SQL (one
+        # subquery, not one query per user). Revoked tokens count too: recent
+        # use is recent activity. NULL owners (client-credential tokens) are
         # filtered out, since NOT IN against a NULL would match nobody.
-        recent_api = Doorkeeper::AccessToken.where(revoked_at: nil)
-                                            .where('last_used_at > ?', cutoff)
+        recent_api = Doorkeeper::AccessToken.where('last_used_at > ?', cutoff)
                                             .where.not(resource_owner_id: nil)
                                             .select(:resource_owner_id)
         scope  = User.where('COALESCE(current_sign_in_at, created_at) < ?', cutoff)
@@ -1540,15 +1540,27 @@ $(inactive_candidates_ruby)
     # Record every deleted handle: DeleteAccountService cannot be undone, so
     # this file is the only trail of what was removed. umask only covers a new
     # file, so an existing log is tightened to 0600 too.
+    # A failure to record deletions fails the step: the accounts are gone, so
+    # the operator must be told the trail is incomplete.
+    local log_failed=false
     if [[ "$output" == *$'\n'"DELETED "* || "$output" == "DELETED "* ]]; then
-        ( umask 077; : >> "$DELETION_LOG" ) && chmod 600 -- "$DELETION_LOG"
+        if ! { ( umask 077; : >> "$DELETION_LOG" ) && chmod 600 -- "$DELETION_LOG"; } 2>/dev/null; then
+            log_failed=true
+        fi
     fi
     while IFS= read -r line; do
         if [[ "$line" == "DELETED "* ]]; then
-            printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${line#DELETED }" >> "$DELETION_LOG"
             count=$((count + 1))
+            if [[ "$log_failed" == "false" ]] && ! printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" \
+                    "${line#DELETED }" >> "$DELETION_LOG" 2>/dev/null; then
+                log_failed=true
+            fi
         fi
     done <<< "$output"
+    if [[ "$log_failed" == "true" ]]; then
+        print_error "Could not record deleted handles in $DELETION_LOG; the list above is the only record"
+        return 1
+    fi
     if (( count > 0 )); then
         print_info "Recorded $count deleted handle(s) in $DELETION_LOG"
     fi
