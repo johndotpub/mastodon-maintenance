@@ -97,8 +97,8 @@ unset MM_LOCK_CREATED
 default_lockfile() {
     if [[ -n "${MM_LOCK_FILE:-}" ]]; then
         printf '%s' "$MM_LOCK_FILE"
-    elif [[ -d /run/lock && -w /run/lock ]]; then
-        printf '%s' "/run/lock/mastodon-maintenance.lock"
+    elif [[ "$EUID" -eq 0 && -d /run && -w /run ]]; then
+        printf '%s' "/run/mastodon-maintenance.lock"
     elif [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" ]]; then
         printf '%s' "$XDG_RUNTIME_DIR/mastodon-maintenance.lock"
     else
@@ -709,6 +709,9 @@ export_domain_blocks() {
         # Surface the Rails diagnostic; otherwise SQL/permission errors are lost.
         if [[ -n "$count" ]]; then
             printf '%s\n' "$count" >&2
+            if [[ "$LOG_TO_FILE" == "true" && -n "$LOG_FILE" ]]; then
+                printf '%s\n' "$count" >> "$LOG_FILE"
+            fi
         fi
         rm -f -- "$tmp_file"
         return 1
@@ -1207,8 +1210,13 @@ cache_status() {
 
 run_domains() {
     local rc=0
-    export_domain_blocks || rc=1
-    purge_domains || rc=1
+    # Never purge from a stale export: if this run's export failed, the file
+    # on disk is the previous one, so skip the purge (and still fail the run).
+    if export_domain_blocks; then
+        purge_domains || rc=1
+    else
+        rc=1
+    fi
     return $rc
 }
 
@@ -1251,8 +1259,13 @@ run_maintenance() {
 
 run_full() {
     local rc=0
-    export_domain_blocks || rc=1
-    purge_domains || rc=1
+    # Never purge from a stale export: if this run's export failed, the file
+    # on disk is the previous one, so skip the purge (and still fail the run).
+    if export_domain_blocks; then
+        purge_domains || rc=1
+    else
+        rc=1
+    fi
     cull_accounts || rc=1
     prune_accounts || rc=1
     remove_old_media || rc=1
@@ -1295,8 +1308,13 @@ run_domain_audit() {
     local rc=0
     list_domain_blocks || rc=1
     check_domain_health || rc=1
-    export_domain_blocks || rc=1
-    purge_domains || rc=1
+    # Never purge from a stale export: if this run's export failed, the file
+    # on disk is the previous one, so skip the purge (and still fail the run).
+    if export_domain_blocks; then
+        purge_domains || rc=1
+    else
+        rc=1
+    fi
     return $rc
 }
 
@@ -1368,39 +1386,77 @@ cleanup_run() {
     fi
 }
 
-# Returns 0 when the PID is a live process. kill -0 fails with EPERM for
-# another user's process, so fall back to /proc before calling it dead.
+# Returns 0 when the PID is a live process. kill -0 also fails with EPERM for
+# a live process owned by another user, so that error counts as alive; /proc
+# and ps cover the rest, so this also holds on macOS and the BSDs.
 pid_alive() {
-    local pid="$1"
+    local pid="$1" err=""
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-    kill -0 "$pid" 2>/dev/null && return 0
-    [[ -d "/proc/$pid" ]]
+    err=$(kill -0 "$pid" 2>&1) && return 0
+    [[ "$err" == *[Pp]ermi* ]] && return 0
+    [[ -d "/proc/$pid" ]] && return 0
+    ps -p "$pid" >/dev/null 2>&1
 }
 
+# Claim the lock with its owner PID already inside. The PID goes into a
+# private temporary file (created with noclobber, so it cannot follow a
+# planted symlink) and is hard-linked into place. link(2) fails if the lock
+# exists, so creation and content are published in one atomic step and no
+# other run can ever observe an empty lock.
 try_create_lock() {
-    local had_noclobber=false rc=0
+    local tmp="$LOCKFILE.$$.tmp" had_noclobber=false rc=0
     [[ -o noclobber ]] && had_noclobber=true
     set -C
-    { printf '%s\n' "$$" > "$LOCKFILE"; } 2>/dev/null || rc=1
+    { printf '%s\n' "$$" > "$tmp"; } 2>/dev/null || rc=2
     [[ "$had_noclobber" == "true" ]] || set +C
+    (( rc == 0 )) || return $rc
+    ln -- "$tmp" "$LOCKFILE" 2>/dev/null || rc=1
+    rm -f -- "$tmp"
+    return $rc
+}
+
+# Remove a lock whose owner is dead, safely against other runs doing the
+# same. A guard directory (mkdir is atomic) admits one recoverer at a time,
+# and the lock is only removed if it still names the dead PID that was read
+# before taking the guard, so a fresh lock claimed in between is never lost.
+recover_stale_lock() {
+    local stale_pid="$1" guard="$LOCKFILE.recover" current="" rc=1
+    mkdir -- "$guard" 2>/dev/null || return 1
+    IFS= read -r current < "$LOCKFILE" 2>/dev/null || true
+    if [[ "$current" == "$stale_pid" ]] && ! pid_alive "$current"; then
+        rm -f -- "$LOCKFILE"
+        rc=0
+    fi
+    rmdir -- "$guard" 2>/dev/null || true
     return $rc
 }
 
 acquire_lock() {
-    local holder="" attempt
+    local holder="" attempt rc
     for attempt in 1 2; do
-        if try_create_lock; then
+        rc=0
+        try_create_lock || rc=$?
+        if (( rc == 0 )); then
             MM_LOCK_CREATED=1
             trap 'cleanup_run' EXIT
             return 0
+        fi
+        if (( rc == 2 )); then
+            print_error "Cannot create lock file in $(dirname -- "$LOCKFILE"); set MM_LOCK_FILE to a writable path"
+            exit 1
         fi
 
         holder=""
         IFS= read -r holder < "$LOCKFILE" 2>/dev/null || true
         if [[ "$attempt" == "1" ]] && ! pid_alive "$holder"; then
-            print_warning "Removing stale lock $LOCKFILE (pid ${holder:-unknown} is not running)"
-            rm -f -- "$LOCKFILE"
-            continue
+            if recover_stale_lock "$holder"; then
+                print_warning "Removed stale lock $LOCKFILE (pid ${holder:-unknown} is not running)"
+                continue
+            fi
+            if [[ -d "$LOCKFILE.recover" ]]; then
+                print_error "Lock recovery in progress ($LOCKFILE.recover). If no other run is active, remove it."
+                exit 1
+            fi
         fi
         break
     done
