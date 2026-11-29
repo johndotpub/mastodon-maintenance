@@ -68,7 +68,7 @@ readonly SCRIPT_AUTHOR="@johndotpub@rewt.link"
 # at this tag; flags used below (e.g. media remove --keep-interacted,
 # domains purge --include-subdomains/--purge-domain-blocks) exist here.
 readonly MIN_MASTODON_VERSION="4.7.3"
-readonly TESTED_MASTODON_VERSION="4.7.3"
+readonly TESTED_MASTODON_VERSION="4.7.6"
 
 # Color codes for output
 readonly RED='\033[0;31m'
@@ -87,9 +87,26 @@ readonly DEFAULT_PREVIEW_CARDS_DAYS=30
 readonly DEFAULT_STATUSES_DAYS=30
 readonly DEFAULT_INACTIVE_DAYS=365
 readonly DEFAULT_DOMAIN_BATCH=25
+readonly DEFAULT_DOMAIN_SEVERITY="suspend"
 DOMAIN_BLOCKS_FILE="domain_blocks.txt"
-readonly LOCKFILE="${TMPDIR:-/tmp}/mastodon-maintenance.lock"
 unset MM_LOCK_CREATED
+
+# Run lock location. A fixed path in world-writable /tmp lets any local user
+# pre-create the lock and block maintenance, so prefer root-managed or
+# per-user runtime directories. MM_LOCK_FILE overrides everything.
+default_lockfile() {
+    if [[ -n "${MM_LOCK_FILE:-}" ]]; then
+        printf '%s' "$MM_LOCK_FILE"
+    elif [[ "$EUID" -eq 0 && -d /run && -w /run ]]; then
+        printf '%s' "/run/mastodon-maintenance.lock"
+    elif [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" ]]; then
+        printf '%s' "$XDG_RUNTIME_DIR/mastodon-maintenance.lock"
+    else
+        printf '%s' "$PWD/.mastodon-maintenance.lock"
+    fi
+}
+LOCKFILE="$(default_lockfile)"
+readonly LOCKFILE
 
 # =============================================================================
 # Global state
@@ -107,6 +124,7 @@ PREVIEW_CARDS_DAYS=$DEFAULT_PREVIEW_CARDS_DAYS
 STATUSES_DAYS=$DEFAULT_STATUSES_DAYS
 INACTIVE_DAYS=$DEFAULT_INACTIVE_DAYS
 DOMAIN_BATCH=$DEFAULT_DOMAIN_BATCH
+DOMAIN_SEVERITY=$DEFAULT_DOMAIN_SEVERITY
 VERBOSE=false
 LOG_TO_FILE=false
 LOG_FILE=""
@@ -132,10 +150,21 @@ print_log() {
     local timestamp
 
     timestamp=$(date '+%Y-%m-%d %H:%M:%S')
-    echo -e "${color}[${timestamp}] [${level}]${NC} $message"
+    # %b only for the colour codes; the message is printed literally so
+    # backslashes in domain names or Rails output are never interpreted.
+    printf '%b[%s] [%s]%b %s\n' "$color" "$timestamp" "$level" "$NC" "$message"
 
     if [[ "$LOG_TO_FILE" == "true" && -n "$LOG_FILE" ]]; then
-        echo "[${timestamp}] [${level}] $message" >> "$LOG_FILE"
+        printf '[%s] [%s] %s\n' "$timestamp" "$level" "$message" >> "$LOG_FILE"
+    fi
+}
+
+# Print captured command output to the terminal and, when logging, the log.
+emit() {
+    [[ -z "$1" ]] && return 0
+    printf '%s\n' "$1"
+    if [[ "$LOG_TO_FILE" == "true" && -n "$LOG_FILE" ]]; then
+        printf '%s\n' "$1" >> "$LOG_FILE"
     fi
 }
 
@@ -148,9 +177,9 @@ print_header() {
     local timestamp
     timestamp=$(date '+%Y-%m-%d %H:%M:%S')
 
-    echo -e "${PURPLE}================================${NC}"
-    echo -e "${PURPLE}[${timestamp}] $1${NC}"
-    echo -e "${PURPLE}================================${NC}"
+    printf '%b================================%b\n' "$PURPLE" "$NC"
+    printf '%b[%s] %s%b\n' "$PURPLE" "$timestamp" "$1" "$NC"
+    printf '%b================================%b\n' "$PURPLE" "$NC"
 
     if [[ "$LOG_TO_FILE" == "true" && -n "$LOG_FILE" ]]; then
         echo "[${timestamp}] [HEADER] $1" >> "$LOG_FILE"
@@ -163,7 +192,6 @@ print_header() {
 
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 
-is_numeric() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
 # Version comparison: returns 0 if $1 >= $2
 # Mastodon::Version.to_s can append a prerelease and/or build metadata
@@ -254,6 +282,28 @@ confirm_destructive() {
 #
 # Both return 0 on success and 1 on failure; nothing swallows the status.
 
+# Run a command, sending its output to the terminal and, when --log-file is
+# active, to the log as well. Without this the log only held the script's own
+# messages and none of tootctl's results.
+run_logged() {
+    local description="$1"
+    shift
+
+    local exit_code=0
+    if [[ "$LOG_TO_FILE" == "true" && -n "$LOG_FILE" ]]; then
+        "$@" </dev/null 2>&1 | tee -a "$LOG_FILE" || exit_code=$?
+    else
+        "$@" </dev/null 2>&1 || exit_code=$?
+    fi
+
+    if (( exit_code == 0 )); then
+        print_success "Completed: $description"
+        return 0
+    fi
+    print_error "Failed: $description (exit code: $exit_code)"
+    return 1
+}
+
 run_native_dry_run() {
     local description="$1"
     shift
@@ -271,15 +321,7 @@ run_native_dry_run() {
         print_info "Working directory: $(pwd)"
     fi
 
-    local exit_code=0
-    if "${args[@]}" </dev/null 2>&1; then
-        print_success "Completed: $description"
-        return 0
-    else
-        exit_code=$?
-        print_error "Failed: $description (exit code: $exit_code)"
-        return 1
-    fi
+    run_logged "$description" "${args[@]}"
 }
 
 run_no_dry_run() {
@@ -300,15 +342,7 @@ run_no_dry_run() {
         print_info "Working directory: $(pwd)"
     fi
 
-    local exit_code=0
-    if "${args[@]}" </dev/null 2>&1; then
-        print_success "Completed: $description"
-        return 0
-    else
-        exit_code=$?
-        print_error "Failed: $description (exit code: $exit_code)"
-        return 1
-    fi
+    run_logged "$description" "${args[@]}"
 }
 
 # =============================================================================
@@ -399,6 +433,8 @@ OPTIONS:
     --yes                    Confirm destructive operations when non-interactive
     --include-subdomains     Include subdomains when purging domains (opt-in)
     --purge-domain-blocks    Also delete the DomainBlock rows while purging
+    --severity LEVEL         Domain blocks to purge: suspend (default) or
+                             all (suspend + silence). noop blocks are never purged
     --no-keep-interacted     Do not protect media attached to statuses locals
                              favourited, bookmarked, quoted, replied to, or boosted
     --concurrency N          Concurrency level (default: $DEFAULT_CONCURRENCY)
@@ -440,9 +476,12 @@ OPERATIONS:
         --deep-cleanup         Complete cleanup with cache clearing
 
 DESTRUCTIVE OPERATIONS:
-    The following permanently delete data and require --yes when stdin is not a
-    TTY: --domains, --full, --deep-cleanup, --domain-audit, --account-cleanup,
-    --clear-cache, --elasticsearch, --remote-statuses, --orphaned-media.
+    Every operation except --feeds and --system-health deletes or rebuilds
+    data, and requires --yes when stdin is not a TTY: --domains, --accounts,
+    --media, --profile-media, --preview-cards, --remote-statuses,
+    --orphaned-media, --clear-cache, --elasticsearch, --all-media,
+    --maintenance, --full, --deep-cleanup, --account-cleanup, --media-audit,
+    --domain-audit.
 
 EXAMPLES:
     $0 --help
@@ -508,13 +547,18 @@ set_operation() {
     return 0
 }
 
-require_numeric() {
-    local flag="$1" value="$2"
-    if [[ -z "$value" ]] || ! is_numeric "$value"; then
+# Validate a numeric flag value and store it, normalised to base 10, in the
+# named variable. A leading zero would otherwise be read as octal by bash
+# arithmetic ("0999: value too great for base"), which made the range checks
+# silently evaluate false and passed the raw value through to tootctl. The
+# length cap stops 64-bit wrap-around from sneaking huge values past them.
+parse_int() {
+    local flag="$1" value="$2" var="$3"
+    if [[ ! "$value" =~ ^[0-9]{1,6}$ ]]; then
         print_error "Invalid value for $flag: '$value'"
         return 1
     fi
-    return 0
+    printf -v "$var" '%d' "$((10#$value))"
 }
 
 parse_arguments() {
@@ -549,38 +593,41 @@ parse_arguments() {
                 shift
                 ;;
             --concurrency)
-                require_numeric "--concurrency" "${2:-}" || exit 1
-                CONCURRENCY="$2"
+                parse_int "--concurrency" "${2:-}" CONCURRENCY || exit 1
                 shift 2
                 ;;
             --media-days)
-                require_numeric "--media-days" "${2:-}" || exit 1
-                MEDIA_DAYS="$2"
+                parse_int "--media-days" "${2:-}" MEDIA_DAYS || exit 1
                 shift 2
                 ;;
             --profile-media-days)
-                require_numeric "--profile-media-days" "${2:-}" || exit 1
-                PROFILE_MEDIA_DAYS="$2"
+                parse_int "--profile-media-days" "${2:-}" PROFILE_MEDIA_DAYS || exit 1
                 shift 2
                 ;;
             --preview-cards-days)
-                require_numeric "--preview-cards-days" "${2:-}" || exit 1
-                PREVIEW_CARDS_DAYS="$2"
+                parse_int "--preview-cards-days" "${2:-}" PREVIEW_CARDS_DAYS || exit 1
                 shift 2
                 ;;
             --statuses-days)
-                require_numeric "--statuses-days" "${2:-}" || exit 1
-                STATUSES_DAYS="$2"
+                parse_int "--statuses-days" "${2:-}" STATUSES_DAYS || exit 1
                 shift 2
                 ;;
             --inactive-days)
-                require_numeric "--inactive-days" "${2:-}" || exit 1
-                INACTIVE_DAYS="$2"
+                parse_int "--inactive-days" "${2:-}" INACTIVE_DAYS || exit 1
                 shift 2
                 ;;
             --domain-batch)
-                require_numeric "--domain-batch" "${2:-}" || exit 1
-                DOMAIN_BATCH="$2"
+                parse_int "--domain-batch" "${2:-}" DOMAIN_BATCH || exit 1
+                shift 2
+                ;;
+            --severity)
+                case "${2:-}" in
+                    suspend|all) DOMAIN_SEVERITY="$2" ;;
+                    *)
+                        print_error "Invalid value for --severity: '${2:-}' (expected suspend or all)"
+                        exit 1
+                        ;;
+                esac
                 shift 2
                 ;;
             --verbose)
@@ -633,20 +680,27 @@ parse_arguments() {
 # All return 0 on success, 1 on failure. Callers aggregate with `|| rc=1`.
 
 export_domain_blocks() {
-    local description="Export domain blocks to $DOMAIN_BLOCKS_FILE"
-
-    # Only remove the previous export once we are committed to rewriting it.
-    # During a dry run DOMAIN_BLOCKS_FILE points at a temporary path, so the
-    # operator's existing export is never touched.
-    if [[ -f "$DOMAIN_BLOCKS_FILE" ]]; then
-        print_info "Replacing existing $DOMAIN_BLOCKS_FILE"
-        rm -f -- "$DOMAIN_BLOCKS_FILE"
+    # Severity filter. Purging deletes every account and status from a domain,
+    # which only matches the intent of a suspend block. Silenced (limited)
+    # domains are included only with --severity all; noop blocks (reject media
+    # or reports only) are never purged.
+    local severities="suspend"
+    if [[ "$DOMAIN_SEVERITY" == "all" ]]; then
+        severities="suspend,silence"
     fi
 
+    # Write to a sibling temporary file and rename it into place, so a failed
+    # export never destroys the previous one. The paths reach Ruby through the
+    # environment rather than being pasted into the source, so quotes in
+    # TMPDIR or the working directory cannot break or inject into the code.
+    local tmp_file="${DOMAIN_BLOCKS_FILE}.tmp.$$"
+    rm -f -- "$tmp_file"
+
     local count=0
-    count=$(rails runner "
-        domains = DomainBlock.order(:domain).pluck(:domain)
-        File.open('$DOMAIN_BLOCKS_FILE', 'w') do |f|
+    count=$(MM_EXPORT_PATH="$tmp_file" MM_EXPORT_SEVERITIES="$severities" rails runner "
+        severities = ENV.fetch('MM_EXPORT_SEVERITIES').split(',')
+        domains = DomainBlock.where(severity: severities).order(:domain).pluck(:domain)
+        File.open(ENV.fetch('MM_EXPORT_PATH'), 'w', 0o600) do |f|
             domains.each { |d| f.puts d }
         end
         print domains.size
@@ -655,16 +709,31 @@ export_domain_blocks() {
         # Surface the Rails diagnostic; otherwise SQL/permission errors are lost.
         if [[ -n "$count" ]]; then
             printf '%s\n' "$count" >&2
+            if [[ "$LOG_TO_FILE" == "true" && -n "$LOG_FILE" ]]; then
+                printf '%s\n' "$count" >> "$LOG_FILE"
+            fi
         fi
+        rm -f -- "$tmp_file"
         return 1
     }
-    print_info "Exported $count domain(s)"
 
-    if [[ ! -f "$DOMAIN_BLOCKS_FILE" ]]; then
+    if [[ ! -f "$tmp_file" ]]; then
         print_error "Domain blocks file was not created"
         return 1
     fi
 
+    if [[ -f "$DOMAIN_BLOCKS_FILE" ]]; then
+        print_info "Replacing existing $DOMAIN_BLOCKS_FILE"
+    fi
+    # Callers test this function in an `if`, where errexit is off, so check
+    # the rename explicitly rather than reporting a stale file as fresh.
+    if ! mv -f -- "$tmp_file" "$DOMAIN_BLOCKS_FILE"; then
+        print_error "Could not write $DOMAIN_BLOCKS_FILE"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
+
+    print_info "Exported $count domain(s) with severity: ${severities//,/, }"
     print_success "Exported domain blocks to $DOMAIN_BLOCKS_FILE"
     return 0
 }
@@ -707,6 +776,7 @@ purge_domains() {
     print_info "  Dry run:            $DRY_RUN"
     print_info "  Include subdomains: $INCLUDE_SUBDOMAINS"
     print_info "  Purge domain blocks: $PURGE_DOMAIN_BLOCKS"
+    print_info "  Severity:           $DOMAIN_SEVERITY"
     print_info "  Concurrency:        $CONCURRENCY"
     print_info "  Batch size:         $DOMAIN_BATCH"
     print_info "  Total domains:      $total"
@@ -941,10 +1011,11 @@ list_inactive_accounts() {
         warn \"Total inactive: #{count}\"
     " 2>&1 </dev/null) || {
         print_error "Failed to list inactive accounts"
+        emit "$output"
         return 1
     }
 
-    echo "$output"
+    emit "$output"
     return 0
 }
 
@@ -980,11 +1051,11 @@ delete_inactive_accounts() {
         puts \"#{dry ? 'Would delete' : 'Deleted'} #{count} inactive account(s)\"
     " 2>&1 </dev/null) || {
         print_error "Failed to delete inactive accounts"
-        echo "$output"
+        emit "$output"
         return 1
     }
 
-    echo "$output"
+    emit "$output"
     return 0
 }
 
@@ -1013,10 +1084,11 @@ list_domain_blocks() {
         puts \"Total: #{rows.size}\"
     " 2>&1 </dev/null) || {
         print_error "Failed to list domain blocks"
+        emit "$output"
         return 1
     }
 
-    echo "$output"
+    emit "$output"
     return 0
 }
 
@@ -1050,10 +1122,11 @@ check_domain_health() {
         puts \"Reachable: #{ok}, unreachable: #{bad}\"
     " 2>&1 </dev/null) || {
         print_error "Failed to check domain health"
+        emit "$output"
         return 1
     }
 
-    echo "$output"
+    emit "$output"
     return 0
 }
 
@@ -1143,8 +1216,13 @@ cache_status() {
 
 run_domains() {
     local rc=0
-    export_domain_blocks || rc=1
-    purge_domains || rc=1
+    # Never purge from a stale export: if this run's export failed, the file
+    # on disk is the previous one, so skip the purge (and still fail the run).
+    if export_domain_blocks; then
+        purge_domains || rc=1
+    else
+        rc=1
+    fi
     return $rc
 }
 
@@ -1187,8 +1265,13 @@ run_maintenance() {
 
 run_full() {
     local rc=0
-    export_domain_blocks || rc=1
-    purge_domains || rc=1
+    # Never purge from a stale export: if this run's export failed, the file
+    # on disk is the previous one, so skip the purge (and still fail the run).
+    if export_domain_blocks; then
+        purge_domains || rc=1
+    else
+        rc=1
+    fi
     cull_accounts || rc=1
     prune_accounts || rc=1
     remove_old_media || rc=1
@@ -1231,8 +1314,13 @@ run_domain_audit() {
     local rc=0
     list_domain_blocks || rc=1
     check_domain_health || rc=1
-    export_domain_blocks || rc=1
-    purge_domains || rc=1
+    # Never purge from a stale export: if this run's export failed, the file
+    # on disk is the previous one, so skip the purge (and still fail the run).
+    if export_domain_blocks; then
+        purge_domains || rc=1
+    else
+        rc=1
+    fi
     return $rc
 }
 
@@ -1291,7 +1379,10 @@ preflight_informational() {
 
 # Serialise runs so two overlapping cron jobs cannot purge concurrently.
 # Pure bash: `set -C` (noclobber) makes the redirection an atomic O_EXCL create,
-# so no external binary is spawned.
+# so no external binary is spawned. The lock holds the owner's PID, so a lock
+# left behind by a run that was killed (SIGKILL, OOM, reboot) is detected as
+# stale and replaced instead of blocking every later run.
+# shellcheck disable=SC2329  # invoked via trap
 cleanup_run() {
     if [[ -n "${MM_LOCK_CREATED:-}" ]]; then
         rm -f -- "$LOCKFILE"
@@ -1301,27 +1392,101 @@ cleanup_run() {
     fi
 }
 
-acquire_lock() {
-    if [[ -n "${MM_LOCKED:-}" ]]; then
-        return 0
-    fi
+# Returns 0 when the PID is a live process. kill -0 also fails with EPERM for
+# a live process owned by another user, so that error counts as alive; /proc
+# and ps cover the rest, so this also holds on macOS and the BSDs.
+pid_alive() {
+    local pid="$1" err=""
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    err=$(kill -0 "$pid" 2>&1) && return 0
+    [[ "$err" == *[Pp]ermi* ]] && return 0
+    [[ -d "/proc/$pid" ]] && return 0
+    ps -p "$pid" >/dev/null 2>&1
+}
 
-    local had_noclobber=false
+# Claim the lock with its owner PID already inside. The PID goes into a
+# private temporary file (created with noclobber, so it cannot follow a
+# planted symlink) and is hard-linked into place. link(2) fails if the lock
+# exists, so creation and content are published in one atomic step and no
+# other run can ever observe an empty lock.
+try_create_lock() {
+    # ln into an existing directory would "succeed" by linking inside it, so
+    # a directory at the lock path is an error, not a lock.
+    if [[ -d "$LOCKFILE" ]]; then
+        return 3
+    fi
+    local tmp="$LOCKFILE.$$.tmp" had_noclobber=false rc=0
     [[ -o noclobber ]] && had_noclobber=true
-
     set -C
-    if { : > "$LOCKFILE"; } 2>/dev/null; then
-        [[ "$had_noclobber" == "true" ]] || set +C
-        printf '%s\n' "$$" > "$LOCKFILE"
-        MM_LOCK_CREATED=1
-        export MM_LOCKED=1
-        trap 'cleanup_run' EXIT
-        return 0
-    fi
+    { printf '%s\n' "$$" > "$tmp"; } 2>/dev/null || rc=2
     [[ "$had_noclobber" == "true" ]] || set +C
+    (( rc == 0 )) || return $rc
+    ln -- "$tmp" "$LOCKFILE" 2>/dev/null || rc=1
+    rm -f -- "$tmp"
+    # Verify the exact path now holds this run's PID.
+    if (( rc == 0 )); then
+        local owner=""
+        IFS= read -r owner < "$LOCKFILE" 2>/dev/null || true
+        [[ -f "$LOCKFILE" && "$owner" == "$$" ]] || rc=1
+    fi
+    return $rc
+}
 
-    local holder=""
-    IFS= read -r holder < "$LOCKFILE" 2>/dev/null || true
+# Remove a lock whose owner is dead, safely against other runs doing the
+# same. A guard directory (mkdir is atomic) admits one recoverer at a time,
+# and the lock is only removed if it still names the dead PID that was read
+# before taking the guard, so a fresh lock claimed in between is never lost.
+recover_stale_lock() {
+    local stale_pid="$1" guard="$LOCKFILE.recover" current="" rc=1
+    # Recovery takes milliseconds, so a guard older than a minute was left by
+    # a run killed mid-recovery; clear it rather than refusing forever.
+    if [[ -d "$guard" ]] && [[ -n "$(find "$guard" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
+        rmdir -- "$guard" 2>/dev/null || true
+    fi
+    mkdir -- "$guard" 2>/dev/null || return 1
+    IFS= read -r current < "$LOCKFILE" 2>/dev/null || true
+    if [[ "$current" == "$stale_pid" ]] && ! pid_alive "$current"; then
+        rm -f -- "$LOCKFILE"
+        rc=0
+    fi
+    rmdir -- "$guard" 2>/dev/null || true
+    return $rc
+}
+
+acquire_lock() {
+    local holder="" attempt rc
+    for attempt in 1 2; do
+        rc=0
+        try_create_lock || rc=$?
+        if (( rc == 0 )); then
+            MM_LOCK_CREATED=1
+            trap 'cleanup_run' EXIT
+            return 0
+        fi
+        if (( rc == 3 )); then
+            print_error "Lock path $LOCKFILE is a directory; remove it or set MM_LOCK_FILE"
+            exit 1
+        fi
+        if (( rc == 2 )); then
+            print_error "Cannot create lock file in $(dirname -- "$LOCKFILE"); set MM_LOCK_FILE to a writable path"
+            exit 1
+        fi
+
+        holder=""
+        IFS= read -r holder < "$LOCKFILE" 2>/dev/null || true
+        if [[ "$attempt" == "1" ]] && ! pid_alive "$holder"; then
+            if recover_stale_lock "$holder"; then
+                print_warning "Removed stale lock $LOCKFILE (pid ${holder:-unknown} is not running)"
+                continue
+            fi
+            if [[ -d "$LOCKFILE.recover" ]]; then
+                print_error "Lock recovery in progress ($LOCKFILE.recover); it is cleared automatically after a minute."
+                exit 1
+            fi
+        fi
+        break
+    done
+
     print_error "Another run is already in progress (lock: $LOCKFILE${holder:+, pid $holder})"
     exit 1
 }
@@ -1332,14 +1497,20 @@ main() {
     # Parse first: logging, verbosity and the operation all come from arguments.
     parse_arguments "$@"
 
-    # Acquire the run lock BEFORE touching the log file: a second invocation
-    # would otherwise truncate the active run's diagnostics before flock rejects it.
+    # Acquire the run lock BEFORE touching the log file, so a rejected second
+    # invocation never writes into the active run's log.
     if [[ -n "$SELECTED_OPERATION" ]]; then
-        acquire_lock "$@"
+        acquire_lock
     fi
 
     if [[ "$LOG_TO_FILE" == "true" ]]; then
-        echo "=== $SCRIPT_NAME v$SCRIPT_VERSION - $(date) ===" > "$LOG_FILE"
+        # Append rather than truncate, so a fixed --log-file path keeps its
+        # history. The log can contain account handles, so create it 0600.
+        ( umask 077; : >> "$LOG_FILE" ) || {
+            print_error "Cannot write log file: $LOG_FILE"
+            exit 1
+        }
+        printf '=== %s v%s - %s ===\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" "$(date)" >> "$LOG_FILE"
     fi
 
     print_header "Starting Mastodon Cleanup Process"
@@ -1366,6 +1537,7 @@ main() {
     print_info "Assume yes:            $ASSUME_YES"
     print_info "Include subdomains:    $INCLUDE_SUBDOMAINS"
     print_info "Purge domain blocks:   $PURGE_DOMAIN_BLOCKS"
+    print_info "Domain severity:       $DOMAIN_SEVERITY"
     print_info "Keep interacted media: $KEEP_INTERACTED"
     print_info "Concurrency:           $CONCURRENCY"
     print_info "Media retention:       $MEDIA_DAYS days"
